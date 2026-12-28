@@ -667,6 +667,13 @@ pub mod gallery {
         }
         call_as("gallery.import", &args)
     }
+
+    /// Document `document` put at `at` in its place in the gallery's order (counting from 0, as
+    /// [`list`] shows them, and kept within it), or in `stack`'s when that is given: the app's own
+    /// drag does the same, and what it keeps of the order is kept the same way.
+    pub fn move_page(document: &str, stack: Option<&str>, at: i64) -> Result<()> {
+        call_as("gallery.move", &json!({ "document": document, "stack": stack, "at": at }))
+    }
 }
 
 /// The artwork's layers.

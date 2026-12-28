@@ -1145,7 +1145,7 @@ impl ArtworkStore {
     }
 
     /// Every folder in `at` in order, those that can't be read this moment (being written) too.
-    fn order(&self, at: &Path) -> Vec<String> {
+    pub(crate) fn order(&self, at: &Path) -> Vec<String> {
         let dirs = folders(at);
         let read: Vec<GalleryEntry> =
             dirs.iter().filter_map(|d| read_artwork(d).map(|artwork| GalleryEntry::Artwork { artwork })).collect();

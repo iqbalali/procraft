@@ -65,10 +65,17 @@ private struct CellSize {
 /// The title's font at its own size, for how wide and tall it is.
 private let titleFont = UIFont.systemFont(ofSize: 36, weight: .bold)
 
-/// How many columns the gallery has in a window `screen` big (the shared core's rule): three
-/// upright and four on its side; in a narrow window (beside another app) by its width.
-private func galleryColumnCount(_ screen: CGSize) -> Int {
-    max(Int(galleryColumns(width: Float(screen.width), landscape: screen.width > screen.height)), 1)
+/// How many columns the gallery's size control may add, and where its step is kept: fewer columns
+/// make the thumbnails bigger, and a step taken away from the count the screen's rule gives.
+private let galleryThumbKey = "gallery.thumb.columns"
+private let galleryThumbMost = 3
+
+/// How many columns the gallery has in a window `screen` big (the shared core's rule), `step` taken
+/// from it: three upright and four on its side, made bigger or smaller by the size control; never
+/// under one, and never more than three added (smaller than the rule makes them).
+private func galleryColumnCount(_ screen: CGSize, step: Int) -> Int {
+    let base = max(Int(galleryColumns(width: Float(screen.width), landscape: screen.width > screen.height)), 1)
+    return min(max(base - step, 1), base + galleryThumbMost)
 }
 
 /// A title row button's name, as More's list shows it.
@@ -161,6 +168,8 @@ struct GalleryView: View {
     @State private var recovery: ProgressShown?
     /// The artwork being opened has taken long enough to say so.
     @State private var slowOpening = false
+    /// The size control's step from the columns the screen's rule gives: minus, bigger thumbnails.
+    @State private var thumbStep = UserDefaults.standard.integer(forKey: galleryThumbKey)
 
     init(onOpen: @escaping (OpenArtwork) -> Void) {
         self.onOpen = onOpen
@@ -200,7 +209,7 @@ struct GalleryView: View {
     /// A stack's artworks flying back into its cell, over the gallery growing back.
     @ViewBuilder private func flyingBack(_ screen: CGSize) -> some View {
         if let back = model.flyingBack {
-            let columns = galleryColumnCount(screen)
+            let columns = galleryColumnCount(screen, step: thumbStep)
             let cell = CellSize(screenWidth: screen.width, columns: columns)
             GeometryReader { place in
                 let origin = Interface.shared.rect(place.frame(in: .global)).origin
@@ -361,7 +370,7 @@ struct GalleryView: View {
     }
 
     private func grid(_ screen: CGSize) -> some View {
-        let columns = galleryColumnCount(screen)
+        let columns = galleryColumnCount(screen, step: thumbStep)
         let cell = CellSize(screenWidth: screen.width, columns: columns)
         return ScrollView {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell.pitch), spacing: 0), count: columns), spacing: 0) {
@@ -794,6 +803,10 @@ struct GalleryView: View {
                         .allowsHitTesting(false)
                 }
                 .animation(.easeInOut(duration: renamed ? 0.3 : 0.15), value: renamed)
+                if !model.entries.isEmpty, !renamed {
+                    thumbStepper
+                        .frame(width: screen.size.width, height: screen.size.height, alignment: .bottomTrailing)
+                }
                 overlays(screen.size)
                 if let what = renaming {
                     RenameArtwork(renaming: what, from: model.thumbAt[what.shown.dir], screen: screen.size) { name in
@@ -831,6 +844,33 @@ struct GalleryView: View {
             }
             .animation(Motion.studioIn, value: model.customOpen)
             .sized(screen)
+    }
+
+    /// The size control's step: a step up takes a column away (bigger thumbnails), a step down
+    /// adds one, three either way the most; kept for the next time.
+    private func stepThumb(_ bigger: Bool) {
+        let step = min(max(thumbStep + (bigger ? 1 : -1), -galleryThumbMost), galleryThumbMost)
+        guard step != thumbStep else { return }
+        thumbStep = step
+        UserDefaults.standard.set(step, forKey: galleryThumbKey)
+    }
+
+    /// The gallery's size control, bottom right: − and + either side of a step, a tap making the
+    /// thumbnails bigger or smaller at once.
+    private var thumbStepper: some View {
+        HStack(spacing: 0) {
+            ForEach([(tr("−"), true), (tr("+"), false)], id: \.1) { label, bigger in
+                Text(verbatim: label)
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(Pc.galleryText)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                    .onTapGesture { stepThumb(bigger) }
+            }
+        }
+        .background(Capsule().fill(Pc.capsule))
+        .overlay(Capsule().strokeBorder(Pc.capsuleEdge, lineWidth: 1))
+        .padding(20)
     }
 
     #if DEBUG

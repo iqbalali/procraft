@@ -147,8 +147,31 @@ impl DocumentAccess for AppDocuments<'_> {
         let stack = (into != root).then_some(into.as_path());
         entry(&new, stack).ok_or_else(|| DocumentError::Failed("it came in without its file".into()))
     }
-}
 
+    fn reorder(&self, document: &str, stack: Option<&str>, at: i64) -> Result<(), DocumentError> {
+        let store = self.store().ok_or_else(|| DocumentError::Unsupported("the gallery wasn't read yet".into()))?;
+        let root = PathBuf::from(store.root());
+        let dir = folders::find_artwork(&root, document)
+            .ok_or_else(|| DocumentError::NotFound(format!("no artwork `{document}`")))?;
+        let into = match stack {
+            None => dir.parent().map_or_else(|| root.clone(), Path::to_path_buf),
+            Some(id) => {
+                if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+                    return Err(DocumentError::NotFound(format!("no stack `{id}`")));
+                }
+                let target = root.join(id);
+                if !target.join("stack.json").is_file() {
+                    return Err(DocumentError::NotFound(format!("no stack `{id}`")));
+                }
+                target
+            }
+        };
+        // the place the gallery's own drag would give: `at` is where the artwork is to be in the
+        // order as it shows, `move_entry` counts from the order without it, which comes to the same
+        store.move_entry(dir.to_string_lossy().into_owned(), at, (dir.parent() != Some(into.as_path())).then(|| into.to_string_lossy().into_owned()));
+        Ok(())
+    }
+}
 /// What runs as a package was made into an artwork, before it is put in another's place: in tests,
 /// something done in the app while a big one was being read.
 #[cfg(test)]

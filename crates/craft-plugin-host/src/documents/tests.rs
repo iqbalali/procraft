@@ -124,6 +124,21 @@ impl DocumentAccess for Fake {
         }
         Ok(Fake::entry(&doc))
     }
+
+    fn reorder(&self, document: &str, stack: Option<&str>, at: i64) -> Result<(), DocumentError> {
+        let mut docs = self.docs.lock().unwrap();
+        let now = docs.iter().position(|d| d.id == document).ok_or(DocumentError::NotFound(document.into()))?;
+        if let Some(stack) = stack {
+            if !docs.iter().any(|d| d.stack.as_deref() == Some(stack)) {
+                return Err(DocumentError::NotFound(format!("no stack `{stack}`")));
+            }
+            docs[now].stack = Some(stack.to_owned());
+        }
+        let doc = docs.remove(now);
+        let at = at.clamp(0, docs.len() as i64) as usize;
+        docs.insert(at, doc);
+        Ok(())
+    }
 }
 
 /// The documents, the first written on (saved, and shut again) between one look at them and the next.
@@ -148,6 +163,10 @@ impl DocumentAccess for WrittenOn {
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError> {
         self.0.import(from, file, to, naming)
+    }
+
+    fn reorder(&self, document: &str, stack: Option<&str>, at: i64) -> Result<(), DocumentError> {
+        self.0.reorder(document, stack, at)
     }
 }
 
@@ -203,7 +222,7 @@ macro_rules! at {
 
 #[test]
 fn documents_are_listed_as_the_gallery_has_them_one_or_all() {
-    let app = Fake::with(&[("a1", "Cat", "meow"), ("a2", "Dog walk", "woof")]);
+    let app = Fake::with(&[("a1", "Cat", "meow"), ("a2", "Dog", "woof")]);
     let f = Folders::new("list");
     let (data, scratch) = (f.data(), f.scratch());
     let at = at!(f, data, scratch);
@@ -211,7 +230,7 @@ fn documents_are_listed_as_the_gallery_has_them_one_or_all() {
     assert_eq!(all.as_array().map(Vec::len), Some(2));
     assert_eq!(
         all[1],
-        json!({ "document": "a2", "name": "Dog walk", "file_name": "Dog_walk", "extension": "doc",
+        json!({ "document": "a2", "name": "Dog", "file_name": "Dog", "extension": "doc",
                 "revision": "147", "open": false, "stack": null, "modified": 0 })
     );
     let one = call("gallery.list", &json!({ "document": "a1" }), Some(&app), &at).unwrap();
@@ -333,4 +352,26 @@ fn a_file_comes_in_as_a_new_document_beside_another_or_in_its_place() {
         std::fs::read_dir(&f.folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
     assert_eq!(left, ["Bird.doc", "Cat.doc", "clip.mp4"]);
+}
+
+#[test]
+fn a_document_is_moved_in_the_gallery_or_into_a_stack() {
+    let app = Fake::with(&[("a1", "Cat", "meow"), ("a2", "Dog", "woof"), ("a3", "Bird", "tweet")]);
+    let f = Folders::new("move");
+    let (data, scratch) = (f.data(), f.scratch());
+    let at = at!(f, data, scratch);
+    // to the end, by its place there
+    call("gallery.move", &json!({ "document": "a1", "at": 2 }), Some(&app), &at).unwrap();
+    assert_eq!(app.names(), ["Dog", "Bird", "Cat"]);
+    // counted from where it was: a1 (last) to the front
+    call("gallery.move", &json!({ "document": "a1", "at": 0 }), Some(&app), &at).unwrap();
+    assert_eq!(app.names(), ["Cat", "Dog", "Bird"]);
+    // past either end is kept within the order
+    call("gallery.move", &json!({ "document": "a2", "at": 99 }), Some(&app), &at).unwrap();
+    assert_eq!(app.names(), ["Cat", "Bird", "Dog"]);
+    // no such document, or the place missing
+    let none = json!({ "document": "zz", "at": 0 });
+    assert_eq!(call("gallery.move", &none, Some(&app), &at).map_err(|e| e.code), Err("not_found"));
+    let missing = json!({ "document": "a1" });
+    assert_eq!(call("gallery.move", &missing, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
 }

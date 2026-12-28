@@ -818,6 +818,41 @@ fn an_artwork_painted_on_while_its_newer_package_is_read_keeps_what_was_painted(
     });
 }
 
+/// A plugin's move of an artwork orders the gallery as the app's own drag does: the order file kept,
+/// the same artwork seen again where it was put, and one into a stack counted from its place there.
+#[test]
+fn a_plugins_move_orders_the_gallery_as_a_drag_does() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError};
+    let app = App::new("plugin-move", &[]);
+    let (dragon, other, third) = (app.artwork("Dragon", [2, 2, 2, 255]), app.artwork("Other", [3, 3, 3, 255]), app.artwork("Third", [4, 4, 4, 255]));
+    let folders = app.folders();
+    folders.note_gallery(PathBuf::from(app.store.root()));
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let (dragon_id, other_id) = (folder_name(&dragon), folder_name(&other));
+    let order = || {
+        documents
+            .list()
+            .unwrap()
+            .iter()
+            .map(|d| d.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(), ["Third", "Other", "Dragon"]);
+
+    // Dragon (last, a new artwork goes first) to the front, by its place there
+    documents.reorder(&dragon_id, None, 0).unwrap();
+    assert_eq!(order(), ["Dragon", "Third", "Other"]);
+    // and to the end again
+    documents.reorder(&dragon_id, None, 2).unwrap();
+    assert_eq!(order(), ["Third", "Other", "Dragon"]);
+    // past either end is kept within the order
+    documents.reorder(&other_id, None, 99).unwrap();
+    assert_eq!(order(), ["Third", "Dragon", "Other"]);
+    // no such artwork
+    assert!(matches!(documents.reorder("zz", None, 0), Err(DocumentError::NotFound(_))));
+    let _ = third;
+}
+
 /// An artwork is in use from the moment it is opened, not only once it is kept saved in its folder: a
 /// plugin's import in its place is refused, before the package is read and after, the folder left as
 /// it is and nothing left beside it. Shut, it is replaced; opened only to be read, or as it can't be

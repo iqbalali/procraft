@@ -126,6 +126,9 @@ pub trait DocumentAccess {
         placing: Placing<'_>,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError>;
+    /// Document `document` put at `at` (its place in the stack's order, as the gallery shows them,
+    /// counting from 0 and kept within it) in `stack`: none, its own; whether that counts.
+    fn reorder(&self, document: &str, stack: Option<&str>, at: i64) -> Result<(), DocumentError>;
 }
 
 /// The formats `document.export` writes.
@@ -221,6 +224,16 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                 }
             };
             Ok(entry.map_err(|e| e.to_api())?.to_json())
+        }
+        "gallery.move" => {
+            let document = opt_text(args, "document")?.ok_or_else(|| ApiError::bad("`document` is the artwork to move"))?;
+            let stack = opt_text(args, "stack")?;
+            let at = args
+                .get("at")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ApiError::bad("`at` is the place in the order, counting from 0"))?;
+            access.reorder(document, stack, at).map_err(|e| e.to_api())?;
+            Ok(Value::Null)
         }
         _ => Err(ApiError::unknown_method(method)),
     }
