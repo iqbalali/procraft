@@ -64,7 +64,7 @@ jobs:
           token="${PAT:-$TOKEN}"
           [ -n "$PAT" ] || echo "::warning::No NIGHTLY_PAT: the tag may be pushed, but a push by the GITHUB_TOKEN starts no other workflow. See the next step if the push reports nothing."
           repo="https://x-access-token:$token@github.com/$GITHUB_REPOSITORY.git"
-          if ! git push "$repo" "${{ steps.tag.outputs.tag }}" >"$RUNNER_TEMP/push" 2>&1; then
+          if ! git push "$repo" "HEAD:refs/tags/${{ steps.tag.outputs.tag }}" >"$RUNNER_TEMP/push" 2>&1; then
             sed "s|https://[^@]*@|https://|" "$RUNNER_TEMP/push"
             exit 1
           fi
