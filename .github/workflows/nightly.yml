@@ -1,0 +1,86 @@
+name: Nightly
+
+# Builds a nightly once a day: computes the nightly tag the release workflow expects
+# (v<version>-nightly.<YYYYMMDD>.<n>, the version android/gradle.properties has; see
+# packaging/release-name.sh), skips when nothing was committed since the last v* tag, and pushes
+# the tag so .github/workflows/release.yml builds the APKs and desktop packages and drafts the
+# pre-release. Pushing a tag with the repository's own GITHUB_TOKEN does not start other
+# workflows, so the tag is pushed with the secret NIGHTLY_PAT (a fine-grained personal access
+# token, read/write contents for this repository); without it the run fails with instructions
+# rather than silently doing nothing.
+on:
+  schedule:
+    # 03:00 UTC every day (runs on the default branch's workflow file)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag the nightly
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the tags and the history since them, to tell whether anything changed
+          fetch-depth: 0
+
+      - name: Skip when nothing was committed since the last tag
+        id: skip
+        run: |
+          last="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          if [ -n "$last" ] && [ -z "$(git rev-list "$last..HEAD")" ]; then
+            echo "Nothing was committed since $last: no nightly."
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute the nightly tag
+        if: ${{ steps.skip.outputs.skip == 'false' }}
+        id: tag
+        run: |
+          version="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
+          date="$(TZ=UTC date +%Y%m%d)"
+          last="$(git ls-remote --tags origin "v$version-nightly.$date.*" |
+            sed -n "s|.*v$version-nightly\\.$date\\.||p" | sort -n | tail -n 1)"
+          echo "tag=v$version-nightly.$date.$(( ${last:-0} + 1 ))" >>"$GITHUB_OUTPUT"
+          echo "Tagging nightly: v$version-nightly.$date.$(( ${last:-0} + 1 ))"
+
+      - name: Push the tag (this fires the Release workflow)
+        if: ${{ steps.skip.outputs.skip == 'false' }}
+        env:
+          PAT: ${{ secrets.NIGHTLY_PAT }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          token="${PAT:-$TOKEN}"
+          [ -n "$PAT" ] || echo "::warning::No NIGHTLY_PAT: the tag may be pushed, but a push by the GITHUB_TOKEN starts no other workflow. See the next step if the push reports nothing."
+          repo="https://x-access-token:$token@github.com/$GITHUB_REPOSITORY.git"
+          if ! git push "$repo" "${{ steps.tag.outputs.tag }}" >"$RUNNER_TEMP/push" 2>&1; then
+            sed "s|https://[^@]*@|https://|" "$RUNNER_TEMP/push"
+            exit 1
+          fi
+          echo "Pushed ${{ steps.tag.outputs.tag }}: the Release workflow is building it."
+
+      - name: Did the push start the Release workflow?
+        # without a PAT the tag is pushed, but a push by the GITHUB_TOKEN starts no other workflow
+        if: ${{ steps.skip.outputs.skip == 'false' }}
+        run: |
+          [ -n "$NIGHTLY_PAT" ] || {
+            echo '::error::The tag was pushed with the GITHUB_TOKEN, which starts no other workflow. To automate the nightly: create a fine-grained personal access token (read/write Contents, this repository only) and add it as the secret NIGHTLY_PAT.'
+            exit 1
+          }
+        env:
+          NIGHTLY_PAT: ${{ secrets.NIGHTLY_PAT }}
+
+      - name: Summarize
+        run: |
+          echo "**${{ steps.tag.outputs.tag }}** tagged: the Release workflow builds it into a draft pre-release titled \"ProCraft ${{ steps.tag.outputs.tag }} (nightly)\"." >>"$GITHUB_STEP_SUMMARY"
