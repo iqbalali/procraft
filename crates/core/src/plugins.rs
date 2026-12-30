@@ -243,6 +243,15 @@ pub struct PluginAction {
     pub place: PluginPlace,
 }
 
+/// A command a running plugin has put in the QuickMenu picker.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PluginQuickItem {
+    pub id: String,
+    pub plugin_id: String,
+    pub command: String,
+    pub label: String,
+}
+
 /// Where else a plugin's action is listed, beside its card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PluginPlace {
@@ -2701,6 +2710,11 @@ impl Plugins {
         };
         actions.extend(self.v2_actions_in(place));
         actions
+    }
+
+    /// The QuickMenu rows registered by running version 2 plugins.
+    pub fn quick_menu_items(&self) -> Vec<PluginQuickItem> {
+        self.v2_quick_menu_items()
     }
 
     /// The controls shown in `place` now besides their cards (interface 8), of the plugins that are

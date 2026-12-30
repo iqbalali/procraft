@@ -13,7 +13,8 @@ use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Shape, Stroke, UiBuild
 use procraft_core::{
     BrushInfo, CanvasSession, QUICK_BUTTON, QUICK_HOLD_MS, QUICK_SLOTS, QuickAction, QuickMenuSet, quick_action_label,
     quick_actions_listed, quick_adjustments_listed, quick_menu_active_after, quick_menu_added, quick_menu_aim,
-    quick_menu_renamed, quick_menus, quick_menus_saved,
+    quick_menu_plugin_menus, quick_menu_renamed, quick_menus, quick_menus_saved_with_plugins,
+    PluginQuickItem,
 };
 
 use crate::icons;
@@ -66,14 +67,16 @@ enum Page {
     Adjustments,
     BrushSets,
     Brushes(usize),
+    Plugins,
 }
 
 /// What a picker's row tapped does: opens a list, or sets the button.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Tap {
     Go(Page),
     Action(QuickAction),
     Brush(u64),
+    Plugin(String, String),
 }
 
 /// What a tapped button does: its action (the menu opened at the point), or its brush given to the
@@ -81,6 +84,7 @@ enum Tap {
 pub enum Ran {
     Action(QuickAction, Pos2),
     Brush(BrushInfo),
+    Plugin { command: String },
 }
 
 pub struct QuickMenu {
@@ -107,6 +111,8 @@ pub struct QuickMenu {
     /// The menus (each six buttons, clockwise from the top), the one kept as active, and the one
     /// the ring shows this time (a menu just added shows without becoming the active one).
     menus: Vec<QuickMenuSet>,
+    /// Plugin button assignments kept in parallel with `menus`: `(plugin_id, command)` per slot.
+    plugin_menus: Vec<Vec<Option<(String, String)>>>,
     active: usize,
     shown_menu: usize,
     /// The menus' popover (the middle tapped): open, the menus added while it shows (listed first,
@@ -123,7 +129,16 @@ pub struct QuickMenu {
 impl Default for QuickMenu {
     fn default() -> QuickMenu {
         let (kept, active) = crate::files::kept_quick_menus();
-        let menus = quick_menus(kept, crate::files::kept_quick_menu());
+        let menus = quick_menus(kept.clone(), crate::files::kept_quick_menu());
+        let mut plugin_menus: Vec<Vec<Option<(String, String)>>> = quick_menu_plugin_menus(kept)
+            .into_iter()
+            .map(|menu| {
+                menu.into_iter()
+                    .map(|key| key.and_then(|key| key.split_once(':').map(|(plugin, command)| (plugin.to_owned(), command.to_owned()))))
+                    .collect()
+            })
+            .collect();
+        plugin_menus.resize_with(menus.len(), || vec![None; 6]);
         let active = active.min(menus.len() - 1);
         QuickMenu {
             at: None,
@@ -138,6 +153,7 @@ impl Default for QuickMenu {
             aimed: None,
             let_go: None,
             menus,
+            plugin_menus,
             active,
             shown_menu: active,
             menus_open: false,
@@ -180,7 +196,13 @@ impl QuickMenu {
         self.aimed = None;
         let (Some(i), Some(opened)) = (slot, self.at) else { return };
         let Some(&action) = self.slots().get(i) else { return };
-        self.let_go = Some(self.slot_brush(session, i).map_or(Ran::Action(action, opened), Ran::Brush));
+        let plugin = self.plugin_menus.get(self.shown_menu).and_then(|menu| menu.get(i)).cloned().flatten();
+        self.let_go = Some(if let Some((plugin_id, command)) = plugin {
+            let _ = plugin_id;
+            Ran::Plugin { command }
+        } else {
+            self.slot_brush(session, i).map_or(Ran::Action(action, opened), Ran::Brush)
+        });
         self.close();
     }
 
@@ -218,7 +240,16 @@ impl QuickMenu {
     }
 
     fn keep(&self) {
-        crate::files::keep_quick_menus(&quick_menus_saved(self.menus.clone()), self.active);
+        let plugins: Vec<Vec<Option<String>>> = self
+            .plugin_menus
+            .iter()
+            .map(|menu| {
+                menu.iter()
+                    .map(|slot| slot.as_ref().map(|(plugin, command)| format!("{plugin}:{command}")))
+                    .collect()
+            })
+            .collect();
+        crate::files::keep_quick_menus(&quick_menus_saved_with_plugins(self.menus.clone(), plugins), self.active);
     }
 
     /// How far open, 0..1: spreading out as it opens, drawing back in as it closes.
@@ -239,6 +270,7 @@ impl QuickMenu {
         look: &mut Look,
         session: &CanvasSession,
         keep_brushes: &mut bool,
+        plugin_items: &[PluginQuickItem],
     ) -> Option<Ran> {
         // what the touch that opened it tapped as it let go
         let tapped = self.let_go.take();
@@ -325,7 +357,15 @@ impl QuickMenu {
                 let edge = Stroke::new(1.0, fade(if lit { pc::ACCENT } else { BUTTON_EDGE }));
                 ui.painter().rect_stroke(button, BUTTON.1 / 2.0, edge, egui::StrokeKind::Inside);
                 let brush = brushes.get(i).cloned().flatten();
-                let label = brush.as_ref().map_or_else(|| quick_action_label(action), |b| b.name.clone());
+                let plugin = self.plugin_menus.get(self.shown_menu).and_then(|menu| menu.get(i)).cloned().flatten();
+                let label = if let Some((plugin_id, command)) = plugin {
+                    plugin_items
+                        .iter()
+                        .find(|item| item.plugin_id == plugin_id && item.command == command)
+                        .map_or_else(|| tr("No Action").to_owned(), |item| item.label.clone())
+                } else {
+                    brush.as_ref().map_or_else(|| quick_action_label(action), |b| b.name.clone())
+                };
                 // on one line, cut by the pill where it is too long (from its left)
                 let painter = ui.painter().with_clip_rect(button.intersect(ui.clip_rect()));
                 let (at, align) = if crate::look::text_width(&painter, &label, 16.0, Weight::SemiBold) > button.width()
@@ -348,7 +388,17 @@ impl QuickMenu {
                 }
                 let held = self.press.is_some_and(|(p, _, held)| p == i && held);
                 if response.clicked() && !held && self.choosing.is_none() && !self.menus_open {
-                    ran = Some(brush.map_or(Ran::Action(action, at), Ran::Brush));
+                    ran = Some(if let Some((_, command)) = self
+                        .plugin_menus
+                        .get(self.shown_menu)
+                        .and_then(|menu| menu.get(i))
+                        .cloned()
+                        .flatten()
+                    {
+                        Ran::Plugin { command }
+                    } else {
+                        brush.map_or(Ran::Action(action, at), Ran::Brush)
+                    });
                 }
                 if !response.is_pointer_button_down_on() && self.press.is_some_and(|(p, _, _)| p == i) {
                     self.press = None;
@@ -360,22 +410,32 @@ impl QuickMenu {
             let centre_x = c.x + dx;
             let top = c.y + dy - BUTTON.1 / 2.0;
             let brush = self.slot_brush(session, i);
-            let picked = self.picker(ctx, look, session, i, brush, (centre_x, top, top + BUTTON.1), screen);
+            let picked = self.picker(ctx, look, session, i, brush, (centre_x, top, top + BUTTON.1), screen, plugin_items);
             let set = match picked {
-                Some(Tap::Action(a)) => Some((a, 0)),
+                Some(Tap::Action(a)) => Some((a, 0, None)),
                 Some(Tap::Brush(brush)) => {
                     let key = session.quick_brush_key_by_id(brush);
                     *keep_brushes |= key != 0;
-                    (key != 0).then_some((QuickAction::Brushes, key))
+                    (key != 0).then_some((QuickAction::Brushes, key, None))
                 }
+                Some(Tap::Plugin(plugin, command)) => Some((QuickAction::None, 0, Some((plugin, command)))),
                 _ => None,
             };
-            if let Some((action, key)) = set {
+            if let Some((action, key, plugin)) = set {
                 if let Some(menu) = self.menus.get_mut(self.shown_menu) {
                     menu.brushes.resize(menu.slots.len(), 0);
                     if let (Some(slot), Some(brush)) = (menu.slots.get_mut(i), menu.brushes.get_mut(i)) {
                         *slot = action;
                         *brush = key;
+                    }
+                }
+                while self.plugin_menus.len() <= self.shown_menu {
+                    self.plugin_menus.push(vec![None; 6]);
+                }
+                if let Some(menu) = self.plugin_menus.get_mut(self.shown_menu) {
+                    menu.resize(6, None);
+                    if let Some(slot) = menu.get_mut(i) {
+                        *slot = plugin;
                     }
                 }
                 self.keep();
@@ -435,6 +495,7 @@ impl QuickMenu {
         brush: Option<BrushInfo>,
         button: (f32, f32, f32),
         screen: Rect,
+        plugin_items: &[PluginQuickItem],
     ) -> Option<Tap> {
         let (centre_x, button_top, button_bottom) = button;
         let current = self.slots().get(slot).copied().unwrap_or(QuickAction::None);
@@ -452,9 +513,11 @@ impl QuickMenu {
             Page::Adjustments => (tr("Adjustments"), Some(Page::Actions)),
             Page::BrushSets => (tr("Brush Set"), Some(Page::Actions)),
             Page::Brushes(_) => (tr("Brushes"), Some(Page::BrushSets)),
+            Page::Plugins => (tr("Plugins"), Some(Page::Actions)),
         };
         let rows: Vec<(String, bool, Tap)> = match self.page {
-            Page::Actions => quick_actions_listed()
+            Page::Actions => {
+                let mut rows: Vec<(String, bool, Tap)> = quick_actions_listed()
                 .into_iter()
                 .map(|row| match row {
                     None => (tr("Adjustments").to_owned(), true, Tap::Go(Page::Adjustments)),
@@ -463,7 +526,12 @@ impl QuickMenu {
                     }
                     Some(a) => (quick_action_label(a), false, Tap::Action(a)),
                 })
-                .collect(),
+                .collect();
+                if !plugin_items.is_empty() {
+                    rows.push((tr("Plugins").to_owned(), true, Tap::Go(Page::Plugins)));
+                }
+                rows
+            }
             Page::Adjustments => {
                 quick_adjustments_listed().into_iter().map(|a| (quick_action_label(a), false, Tap::Action(a))).collect()
             }
@@ -473,12 +541,22 @@ impl QuickMenu {
             Page::Brushes(s) => sets.get(s).map_or_else(Vec::new, |set| {
                 set.brushes.iter().map(|b| (b.name.clone(), false, Tap::Brush(b.id))).collect()
             }),
+            Page::Plugins => plugin_items
+                .iter()
+                .map(|item| (item.label.clone(), false, Tap::Plugin(item.plugin_id.clone(), item.command.clone())))
+                .collect(),
         };
         let chosen = match self.page {
             Page::Actions => quick_actions_listed().iter().position(|&r| r == Some(current)),
             Page::Adjustments => Some(quick_adjustments_listed().iter().position(|&a| a == current).unwrap_or(0)),
             Page::BrushSets => Some(brush.as_ref().map_or(0, |b| b.set as usize)),
             Page::Brushes(s) => Some(brush.as_ref().filter(|b| b.set as usize == s).map_or(0, |b| b.index as usize)),
+            Page::Plugins => {
+                let plugin = self.plugin_menus.get(self.shown_menu).and_then(|menu| menu.get(slot)).cloned().flatten();
+                plugin.and_then(|(plugin_id, command)| {
+                    plugin_items.iter().position(|item| item.plugin_id == plugin_id && item.command == command)
+                })
+            }
         };
         let mut picked = None;
         egui::Area::new(Id::unique("quick picker")).fixed_pos(screen.min).order(Order::Tooltip).show(ctx, |ui| {
@@ -546,7 +624,7 @@ impl QuickMenu {
                             look.icon(ui, &icons::CHEVRON_RIGHT, at, 18.0, colour);
                         }
                         if response.clicked() {
-                            picked = Some(*tap);
+                            picked = Some(tap.clone());
                         }
                     }
                     ui.add_space(6.0);
@@ -777,6 +855,7 @@ impl QuickMenu {
         if add {
             self.menus = quick_menu_added(std::mem::take(&mut self.menus));
             let new = self.menus.len() - 1;
+            self.plugin_menus.resize(self.menus.len(), vec![None; 6]);
             // it shows, but the active one stays until a row is chosen
             self.fresh.insert(0, new);
             self.shown_menu = new;
@@ -799,6 +878,9 @@ impl QuickMenu {
             return;
         }
         self.menus.remove(i);
+        if i < self.plugin_menus.len() {
+            self.plugin_menus.remove(i);
+        }
         let after = |k: usize| quick_menu_active_after(k as u32, i as u32) as usize;
         self.active = after(self.active);
         self.shown_menu = after(self.shown_menu);

@@ -789,6 +789,11 @@ impl Plugins {
         true
     }
 
+    /// Runs a running plugin's registered command directly.
+    pub fn run_plugin_command_name(&self, name: &str) -> bool {
+        self.run_plugin_command(name, Value::Null)
+    }
+
     /// The command `command` (`<id>:<name>`) of a plugin that is on asked from the gallery (a
     /// Pull or a Push): it runs, the plugins' work waited for, and what came in from a folder as
     /// it ran taken for the caller (so the gallery's next look isn't told of it). None if no
@@ -1074,6 +1079,15 @@ impl Plugins {
                     .map(|m| m.action.clone())
                     .collect::<Vec<_>>()
             })
+            .collect()
+    }
+
+    /// The QuickMenu rows registered by running version 2 plugins.
+    pub(crate) fn v2_quick_menu_items(&self) -> Vec<crate::plugins::PluginQuickItem> {
+        self.hooks
+            .v2_hosts()
+            .iter()
+            .flat_map(|host| host.registry().quick_menu_items.clone())
             .collect()
     }
 

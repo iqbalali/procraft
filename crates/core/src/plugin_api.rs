@@ -465,6 +465,7 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             run_app_command(state, &format!("tool.{tool}"), &Value::Null)
         }
         "ui.menu_item" => ui_menu_item(state, &args),
+        "ui.quickmenu_item" => ui_quickmenu_item(state, &args),
         "ui.action_badge" => {
             let key = format!("{}.{}", state.shared.id, text(&args, "id")?);
             let pending = args.get("pending").and_then(Value::as_bool)
@@ -489,8 +490,11 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
                 let mut registry = state.shared.registry();
                 let before = registry.menu_items.len();
                 registry.menu_items.retain(|m| m.action.key != key);
+                let quick_before = registry.quick_menu_items.len();
+                let short = text(&args, "id")?;
+                registry.quick_menu_items.retain(|m| m.plugin_id != state.shared.id || m.id != short);
                 registry.badged_actions.remove(&key);
-                registry.menu_items.len() != before
+                registry.menu_items.len() != before || registry.quick_menu_items.len() != quick_before
             };
             mark(state);
             Ok(json!({ "removed": removed }))
@@ -1090,6 +1094,38 @@ fn ui_menu_item(state: &HostState, args: &Value) -> Answer {
     }
     mark(state);
     Ok(json!({ "key": key }))
+}
+
+fn ui_quickmenu_item(state: &HostState, args: &Value) -> Answer {
+    let id = text(args, "id")?;
+    if !valid_key(id) {
+        return Err(ApiError::bad("a QuickMenu item's id is lowercase letters, digits and _"));
+    }
+    let label = state.shared.messages.text(labelled(args, "label", 40)?);
+    let command = text(args, "command")?;
+    if command.is_empty() || command.len() > 200 {
+        return Err(ApiError::bad("`command` names a command"));
+    }
+    let command = if command.contains(':') || crate::commands::is_app_command(command) {
+        command.to_owned()
+    } else {
+        format!("{}:{command}", state.shared.id)
+    };
+    let item = crate::plugins::PluginQuickItem {
+        id: id.to_owned(),
+        plugin_id: state.shared.id.clone(),
+        command,
+        label,
+    };
+    {
+        let mut registry = state.shared.registry();
+        match registry.quick_menu_items.iter_mut().find(|m| m.plugin_id == state.shared.id && m.id == item.id) {
+            Some(was) => *was = item,
+            None => registry.quick_menu_items.push(item),
+        }
+    }
+    mark(state);
+    Ok(json!({ "key": format!("{}.{}", state.shared.id, id) }))
 }
 
 fn ui_show_panel(state: &HostState, args: &Value) -> Answer {

@@ -2024,8 +2024,12 @@ impl Interface {
 
     /// The QuickMenu, while it shows: what a button does is done.
     fn quick_menu(&mut self, ctx: &egui::Context, session: &CanvasSession) {
-        match self.quick_menu.show(ctx, &mut self.look, session, &mut self.keep_brushes) {
+        let plugin_items = self.prefs.plugins.quick_menu_items();
+        match self.quick_menu.show(ctx, &mut self.look, session, &mut self.keep_brushes, &plugin_items) {
             Some(crate::quick_menu::Ran::Action(action, at)) => self.run_quick_by_person(ctx, session, action, at),
+            Some(crate::quick_menu::Ran::Plugin { command }) => {
+                self.prefs.plugins.run_plugin_command_name(&command);
+            }
             // a button set to a brush gives it to the current tool
             Some(crate::quick_menu::Ran::Brush(b)) if session.select_brush_by_id(b.id) => {
                 self.keep_brushes = true;

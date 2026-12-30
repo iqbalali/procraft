@@ -321,10 +321,58 @@ fn menu_slots(saved: &str) -> Option<(Vec<QuickAction>, Vec<u64>)> {
         .split(',')
         .map(|n| match n.strip_prefix(BRUSH_KEPT).and_then(|k| k.parse::<u64>().ok()) {
             Some(key) => (QuickAction::Brushes, key),
+            None if n.starts_with("PLUGIN:") => (QuickAction::None, 0),
             None => (ACTIONS.iter().find(|e| e.1 == n).map_or(QuickAction::None, |e| e.0), 0),
         })
         .collect();
     (slots.len() == DEFAULTS.len()).then(|| slots.into_iter().unzip())
+}
+
+/// The plugin rows held by QuickMenu buttons: one list per menu, six slots each.
+/// A slot key is `plugin_id:command`, or none for an app action or brush.
+#[uniffi::export]
+pub fn quick_menu_plugin_menus(saved: Option<String>) -> Vec<Vec<Option<String>>> {
+    saved
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, slots)| slots))
+        .map(|slots| {
+            let mut rows: Vec<Option<String>> = slots
+                .split(',')
+                .map(|slot| slot.strip_prefix("PLUGIN:").and_then(|key| key.split_once(':').map(|_| key.to_owned())))
+                .collect();
+            rows.resize(DEFAULTS.len(), None);
+            rows
+        })
+        .collect()
+}
+
+/// The menus and plugin button assignments kept together.
+#[uniffi::export]
+pub fn quick_menus_saved_with_plugins(menus: Vec<QuickMenuSet>, plugins: Vec<Vec<Option<String>>>) -> String {
+    menus
+        .iter()
+        .enumerate()
+        .map(|(m, menu)| {
+            let slots: Vec<String> = menu
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(i, &action)| {
+                    if let Some(key) = plugins.get(m).and_then(|slots| slots.get(i)).cloned().flatten() {
+                        format!("PLUGIN:{key}")
+                    } else {
+                        match (i, menu.brushes.get(i).copied().unwrap_or(0)) {
+                            (_, key) if action == QuickAction::Brushes && key != 0 => format!("{BRUSH_KEPT}{key}"),
+                            _ => entry(action).1.to_owned(),
+                        }
+                    }
+                })
+                .collect();
+            format!("{}\t{}", menu.name.replace(['\t', '\n', '\r'], " "), slots.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn menu_name(n: usize) -> String {
@@ -550,6 +598,17 @@ mod tests {
         let kept = quick_menus_saved(menus.clone());
         assert!(kept.contains(",BRUSH:7,BRUSHES,"), "{kept}");
         assert_eq!(quick_menus(Some(kept), None), menus);
+    }
+
+    #[test]
+    fn a_quick_menu_button_keeps_a_plugin_id_and_command() {
+        let mut menus = quick_menus(None, None);
+        menus[0].slots[1] = QuickAction::None;
+        let plugins = vec![vec![None, Some("example.plugin:white-out".into()), None, None, None, None]];
+        let kept = quick_menus_saved_with_plugins(menus.clone(), plugins);
+        assert!(kept.contains("PLUGIN:example.plugin:white-out"));
+        assert_eq!(quick_menu_plugin_menus(Some(kept.clone()))[0][1].as_deref(), Some("example.plugin:white-out"));
+        assert_eq!(quick_menus(Some(kept), None)[0].slots[1], QuickAction::None);
     }
 
     #[test]

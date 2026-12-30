@@ -209,6 +209,7 @@ impl WebState {
 pub(crate) struct Registry {
     pub commands: Vec<OwnCommand>,
     pub menu_items: Vec<MenuItem>,
+    pub quick_menu_items: Vec<crate::plugins::PluginQuickItem>,
     pub badged_actions: std::collections::BTreeSet<String>,
     /// Its settings (`ui.settings`), shown on its card: their keys are `<plugin id>.<key>`.
     pub settings: Vec<PluginControl>,

@@ -457,7 +457,7 @@ pub use plugins::{
     InterfacePart, NoticeKind, PickedFile, PluginAction, PluginChoice, PluginColour, PluginControl, PluginFeature,
     PluginFileKind, PluginFolder, PluginHeader, PluginInfo, PluginMenuPlace, PluginOffer, PluginPart, PluginPick,
     PluginPickFrom, PluginPicture, PluginPlace, PluginPlatform, PluginPressed, PluginRequest, PluginResponse,
-    PluginSlider, PluginSource, PluginSwitch, PluginTexture, Plugins, SafeModeOffer, SizeDrag, SliderLook,
+    PluginSlider, PluginSource, PluginSwitch, PluginTexture, PluginQuickItem, Plugins, SafeModeOffer, SizeDrag, SliderLook,
     WEB_PANEL_SCHEME, WebAnswer, WebPanel, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
     plugin_file_most_bytes, plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices,
     plugin_slider_chosen, plugin_slider_on_knob, plugin_slider_shown, plugin_slider_whole,
@@ -478,7 +478,8 @@ pub use quick_menu::{
     pen_button_choices, pen_button_plugin_actions, pen_buttons_saved, phone_quick_actions_listed, quick_action_adjusts,
     quick_action_label, quick_actions_listed, quick_adjustments_listed, quick_menu_active_after,
     quick_menu_active_after_top, quick_menu_added, quick_menu_added_first, quick_menu_aim, quick_menu_hold_ms,
-    quick_menu_renamed, quick_menu_saved, quick_menu_slots, quick_menus, quick_menus_saved,
+    quick_menu_plugin_menus, quick_menu_renamed, quick_menu_saved, quick_menu_slots, quick_menus, quick_menus_saved,
+    quick_menus_saved_with_plugins,
 };
 pub use quickshape::{QuickShapeAnchor, QuickShapeInfo, QuickShapeKind, quickshape_snapped_notice};
 pub use reference_view::{
