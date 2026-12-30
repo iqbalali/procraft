@@ -58,6 +58,7 @@ pub struct Doomed {
 /// Artworks and stacks on their way into the system's trash.
 pub struct Deletes {
     to_trash: ToTrash,
+    store: Option<std::sync::Arc<procraft_core::ArtworkStore>>,
     /// Those it hasn't taken yet, since when, when the app last had their files in hand, and when
     /// they were last tried.
     waiting: Vec<Doomed>,
@@ -69,7 +70,11 @@ pub struct Deletes {
 impl Deletes {
     pub fn new(to_trash: ToTrash) -> Deletes {
         let now = Instant::now();
-        Deletes { to_trash, waiting: Vec::new(), began: now, held: now, tried: now }
+        Deletes { to_trash, store: None, waiting: Vec::new(), began: now, held: now, tried: now }
+    }
+
+    pub fn watch_store(&mut self, store: std::sync::Arc<procraft_core::ArtworkStore>) {
+        self.store = Some(store);
     }
 
     /// Puts `doomed` in the trash; what it doesn't take at once waits ([`Self::go_on`]).
@@ -103,15 +108,22 @@ impl Deletes {
 
     fn try_again(&mut self, now: Instant) {
         self.tried = now;
-        let Deletes { to_trash, waiting, .. } = self;
+        let Deletes { to_trash, waiting, store, .. } = self;
         waiting.retain(|d| {
             let path = Path::new(&d.dir);
             // gone already
             if matches!(path.try_exists(), Ok(false)) {
                 return false;
             }
+            let documents = store.as_ref().map(|store| store.deletion_documents(d.dir.clone())).unwrap_or_default();
+            let stacks = store.as_ref().map(|store| store.deletion_stacks(d.dir.clone())).unwrap_or_default();
             match to_trash(path) {
-                Ok(()) => log::info!("an artwork's folder put in the system's trash"),
+                Ok(()) => {
+                    if matches!(path.try_exists(), Ok(false)) && let Some(store) = store.as_ref() {
+                        store.notify_deleted_entries(documents, stacks);
+                    }
+                    log::info!("an artwork's folder put in the system's trash");
+                }
                 Err(Refused::Kept) => log::info!("an artwork's folder kept: it wasn't to be erased for good"),
                 Err(Refused::CantTake(e)) => {
                     log::warn!("the system's trash didn't take an artwork's folder: {e}");
@@ -344,6 +356,49 @@ mod tests {
     fn whole(d: &Doomed) -> bool {
         let read = |f: &str| std::fs::read_to_string(Path::new(&d.dir).join(f)).unwrap_or_default();
         read("artwork.json") == "doc" && read("layers/1") == "paint"
+    }
+
+    #[test]
+    fn putting_an_artwork_in_the_system_trash_notifies_folder_sync() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless().map_err(|e| eprintln!("skipped: {e}")) else { return };
+        let root = std::env::temp_dir().join(format!("procraft-trash-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("synced");
+        std::fs::create_dir_all(&folder).unwrap();
+        let plugins = procraft_core::Plugins::with_bundled(root.join("plugins").to_string_lossy().into_owned());
+        let access = std::sync::Arc::new(procraft_core::PlainFolderAccess);
+        plugins.use_folder_access(access.clone(), root.join("work").to_string_lossy().into_owned());
+        plugins.use_path_access(access);
+        let id = "io.github.artcraftandroid.storage-folder";
+        assert!(plugins.set_on(id.to_owned(), true));
+        assert!(plugins.set_folder(format!("{id}.folder"), folder.to_string_lossy().into_owned(), "Sync".into()));
+        assert!(plugins.set_switch(format!("{id}.keep_artworks"), true));
+        let store = procraft_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        plugins.gallery_opened(std::sync::Arc::clone(&store));
+
+        let dir = store.new_folder(None);
+        let session = procraft_core::CanvasSession::new(64, 64);
+        session.use_gpu(gpu);
+        session.show_in(64, 64);
+        session.set_name("Dragon".into());
+        session.save(dir.clone()).unwrap();
+        drop(session);
+        assert!(plugins.plugin_command_brought(&format!("{id}:push")).is_some());
+        let package = folder.join("Dragon.procraft");
+        assert!(package.is_file());
+
+        let trash = root.join("trashed");
+        let mut deletes = Deletes::new(Box::new(move |path| {
+            std::fs::rename(path, &trash).map_err(|e| Refused::CantTake(e.to_string()))
+        }));
+        deletes.watch_store(store);
+        deletes.start(vec![Doomed { dir, name: "Dragon".into() }], Instant::now());
+        let until = Instant::now() + Duration::from_secs(20);
+        while package.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!package.exists(), "the trash operation should sync the deletion without Push");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// "No" to erasing an artwork for good, asked by the system, leaves it whole and isn't asked again.

@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use craft_plugin_host::documents::{DocumentAccess, DocumentEntry, DocumentError, Exported, Naming, Placing};
+use craft_plugin_host::documents::{
+    DocumentAccess, DocumentEntry, DocumentError, Exported, Naming, Placing, StackEntry,
+};
 
 use crate::CanvasSession;
 use crate::folders::{self, BROUGHT_EXTENSIONS, PACKAGE_EXTENSION, artwork_name, folder_name, revision_of};
@@ -50,7 +52,7 @@ fn in_use() -> DocumentError {
 
 impl AppDocuments<'_> {
     fn store(&self) -> Option<ArtworkStore> {
-        self.folders.gallery().map(ArtworkStore::reading)
+        self.folders.gallery().map(ArtworkStore::reading_keeping_empty)
     }
 
     /// The folder of the artwork `id`: in the gallery, or open.
@@ -155,8 +157,10 @@ impl DocumentAccess for AppDocuments<'_> {
             .ok_or_else(|| DocumentError::NotFound(format!("no artwork `{document}`")))?;
         let into = match stack {
             None => dir.parent().map_or_else(|| root.clone(), Path::to_path_buf),
+            // (`` (empty): out of the stack, to the gallery)
+            Some("") => root.clone(),
             Some(id) => {
-                if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+                if id.contains(['/', '\\']) || id == "." || id == ".." {
                     return Err(DocumentError::NotFound(format!("no stack `{id}`")));
                 }
                 let target = root.join(id);
@@ -168,9 +172,81 @@ impl DocumentAccess for AppDocuments<'_> {
         };
         // the place the gallery's own drag would give: `at` is where the artwork is to be in the
         // order as it shows, `move_entry` counts from the order without it, which comes to the same
-        store.move_entry(dir.to_string_lossy().into_owned(), at, (dir.parent() != Some(into.as_path())).then(|| into.to_string_lossy().into_owned()));
+        store.move_entry(
+            dir.to_string_lossy().into_owned(),
+            at,
+            (dir.parent() != Some(into.as_path())).then(|| into.to_string_lossy().into_owned()),
+        );
         Ok(())
     }
+
+    fn stacks(&self) -> Result<Vec<StackEntry>, DocumentError> {
+        let store = self.store().ok_or_else(|| DocumentError::Unsupported("the gallery wasn't read yet".into()))?;
+        Ok(store
+            .list(None)
+            .iter()
+            .filter_map(|shown| match shown {
+                GalleryEntry::Stack { dir, name, .. } => {
+                    Some(StackEntry { stack: folder_name(Path::new(dir)), name: name.clone() })
+                }
+                GalleryEntry::Artwork { .. } => None,
+            })
+            .collect())
+    }
+
+    fn make_stack(&self, documents: &[&str], name: Option<&str>, at: Option<i64>) -> Result<StackEntry, DocumentError> {
+        if documents.is_empty() {
+            return Err(DocumentError::Failed("a stack holds at least one artwork".into()));
+        }
+        let store = self.store().ok_or_else(|| DocumentError::Unsupported("the gallery wasn't read yet".into()))?;
+        let root = PathBuf::from(store.root());
+        let dirs: Vec<PathBuf> = documents
+            .iter()
+            .map(|id| {
+                folders::find_artwork(&root, id).ok_or_else(|| DocumentError::NotFound(format!("no artwork `{id}`")))
+            })
+            .collect::<Result<_, _>>()?;
+        let dir = store.stack(dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect());
+        if !Path::new(&dir).join(crate::gallery::STACK_FILE).is_file() {
+            return Err(DocumentError::Failed("the stack couldn't be made".into()));
+        }
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            store.rename_stack(dir.clone(), name.to_owned());
+        }
+        if let Some(at) = at {
+            store.move_entry(dir.clone(), at, None);
+        }
+        Ok(StackEntry { stack: folder_name(Path::new(&dir)), name: stack_name(Path::new(&dir)) })
+    }
+
+    fn rename_stack(&self, stack: &str, name: &str) -> Result<(), DocumentError> {
+        let store = self.store().ok_or_else(|| DocumentError::Unsupported("the gallery wasn't read yet".into()))?;
+        let dir = stack_dir(&store.root(), stack)?;
+        store.rename_stack(dir.to_string_lossy().into_owned(), name.to_owned());
+        Ok(())
+    }
+}
+
+/// The stack's folder in the gallery, by its id (its folder's name): checked as a plain name, there
+/// and holding its name file.
+fn stack_dir(root: &str, stack: &str) -> Result<PathBuf, DocumentError> {
+    if stack.is_empty() || stack.contains(['/', '\\']) || stack == "." || stack == ".." {
+        return Err(DocumentError::NotFound(format!("no stack `{stack}`")));
+    }
+    let dir = PathBuf::from(root).join(stack);
+    if !dir.join(crate::gallery::STACK_FILE).is_file() {
+        return Err(DocumentError::NotFound(format!("no stack `{stack}`")));
+    }
+    Ok(dir)
+}
+
+/// A stack's name, as its folder holds it (`{"name": …}`, "Stack" if it came to hold none).
+fn stack_name(dir: &Path) -> String {
+    std::fs::read(dir.join(crate::gallery::STACK_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|j| j.get("name").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "Stack".to_owned())
 }
 /// What runs as a package was made into an artwork, before it is put in another's place: in tests,
 /// something done in the app while a big one was being read.

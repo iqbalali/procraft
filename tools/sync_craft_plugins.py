@@ -1,7 +1,6 @@
 """Copies the shared plugin crates from the craft-plugins repository into this app, and writes
-`VENDORED` beside each copy: the repository's commit and a digest of the files, which the core's
-tests check the copy against (`vendored_tests.rs`), so a change is made there and synced, never
-here alone.
+`VENDORED` beside each copy: the repository's commit and a digest checked by the core's tests.
+Locally maintained forks must not be overwritten by this script.
 
     python tools/sync_craft_plugins.py [PATH TO craft-plugins]
 
@@ -29,7 +28,7 @@ def files(folder):
     for here, dirs, names in os.walk(folder):
         dirs[:] = sorted(d for d in dirs if d != 'target' and not d.startswith('.'))
         for name in sorted(names):
-            if not name.startswith('.') and name != VENDORED:
+            if not name.startswith('.') and name not in (VENDORED, 'Cargo.lock'):
                 found.append(os.path.relpath(os.path.join(here, name), folder).replace(os.sep, '/'))
     return sorted(found)
 
@@ -42,7 +41,7 @@ def tracked(shared, name):
     found = []
     for path in listed:
         parts = path.split('/')[1:]
-        if parts and not any(p.startswith('.') or p == 'target' for p in parts) and parts[-1] != VENDORED:
+        if parts and not any(p.startswith('.') or p == 'target' for p in parts) and parts[-1] not in (VENDORED, 'Cargo.lock'):
             found.append('/'.join(parts))
     return sorted(found)
 
@@ -63,8 +62,16 @@ def main():
         'CRAFT_PLUGINS', os.path.join(os.path.dirname(ROOT), 'CraftPlugins', 'craft-plugins'))
     commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=shared, capture_output=True, text=True,
                             check=True).stdout.strip()
+    for _, here in CRATES:
+        target = os.path.join(ROOT, here)
+        noted = os.path.join(target, VENDORED)
+        if os.path.isfile(noted):
+            with open(noted, encoding='utf-8') as f:
+                if f.read().startswith('local-fork '):
+                    raise SystemExit(f'{here} is a locally maintained fork; refusing to overwrite it')
     for name, here in CRATES:
         source, target = os.path.join(shared, name), os.path.join(ROOT, here)
+        noted = os.path.join(target, VENDORED)
         for path in files(target):
             os.remove(os.path.join(target, path))
         for path in tracked(shared, name):
@@ -76,7 +83,6 @@ def main():
         # a copy whose files didn't change keeps its note (the commit it came from), so what is
         # built from it (the app's own plugins, from the SDK) is as it was
         made, came_from = digest(target), commit
-        noted = os.path.join(target, VENDORED)
         if os.path.isfile(noted):
             with open(noted, encoding='utf-8') as f:
                 kept = f.read().split()

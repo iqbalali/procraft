@@ -201,6 +201,14 @@ Build time dependencies:
 
 `cargo test --workspace` runs the engine's and the renderer's tests on the desktop.
 
+Nightly builds run at 03:00 UTC and publish a pre-release only after the Android APK, Linux x86-64
+`.deb`, macOS universal `.dmg`, and iPadOS `.ipa` succeed. The iPad IPA is unsigned and needs a
+sideloading tool; without Apple signing credentials, macOS builds are ad hoc signed and not
+notarized. Android requires the repository secrets `PROCRAFT_KEYSTORE_BASE64`,
+`PROCRAFT_KEYSTORE_PASSWORD`, `PROCRAFT_KEY_ALIAS`, and `PROCRAFT_KEY_PASSWORD` for a persistent
+release key. Use the same key across versions so Android can install updates. The Release workflow
+can also be run manually as a test build.
+
 | Path | What |
 |---|---|
 | `crates/engine` | document, brushes, stroke geometry, canvas view (no GPU) |

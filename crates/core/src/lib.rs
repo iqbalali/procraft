@@ -384,7 +384,9 @@ pub use floating::{
     FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,
     floating_key, floating_moved, floating_read, floating_resized, floating_sizes,
 };
-pub use folders::{FOLDER_UNREACHABLE, FolderAccess, FolderBroughtIn, FolderEntry, FolderError, PlainFolderAccess};
+pub use folders::{
+    FOLDER_UNREACHABLE, FolderAccess, FolderBroughtIn, FolderEntry, FolderError, PathFolderAccess, PlainFolderAccess,
+};
 pub use font_files::linux_font_files;
 pub use frame::{configure, screen_profile};
 pub use gallery::{

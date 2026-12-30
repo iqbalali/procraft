@@ -1,13 +1,7 @@
 name: Nightly
 
-# Builds a nightly once a day: computes the nightly tag the release workflow expects
-# (v<version>-nightly.<YYYYMMDD>.<n>, the version android/gradle.properties has; see
-# packaging/release-name.sh), skips when nothing was committed since the last v* tag, and pushes
-# the tag so .github/workflows/release.yml builds the APKs and desktop packages and drafts the
-# pre-release. Pushing a tag with the repository's own GITHUB_TOKEN does not start other
-# workflows, so the tag is pushed with the secret NIGHTLY_PAT (a fine-grained personal access
-# token, read/write contents for this repository); without it the run fails with instructions
-# rather than silently doing nothing.
+# Tags the current commit every day, then explicitly dispatches the Release workflow on that tag.
+# A GITHUB_TOKEN tag push does not trigger a push workflow, but workflow_dispatch is supported.
 on:
   schedule:
     # 03:00 UTC every day (runs on the default branch's workflow file)
@@ -27,25 +21,13 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
-          # the tags and the history since them, to tell whether anything changed
           fetch-depth: 0
 
-      - name: Skip when nothing was committed since the last tag
-        id: skip
-        run: |
-          last="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
-          if [ -n "$last" ] && [ -z "$(git rev-list "$last..HEAD")" ]; then
-            echo "Nothing was committed since $last: no nightly."
-            echo "skip=true" >>"$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >>"$GITHUB_OUTPUT"
-          fi
-
       - name: Compute the nightly tag
-        if: ${{ steps.skip.outputs.skip == 'false' }}
         id: tag
         run: |
           version="$(sed -n 's/^procraft\.version=//p' android/gradle.properties | tr -d '\r')"
@@ -55,32 +37,16 @@ jobs:
           echo "tag=v$version-nightly.$date.$(( ${last:-0} + 1 ))" >>"$GITHUB_OUTPUT"
           echo "Tagging nightly: v$version-nightly.$date.$(( ${last:-0} + 1 ))"
 
-      - name: Push the tag (this fires the Release workflow)
-        if: ${{ steps.skip.outputs.skip == 'false' }}
-        env:
-          PAT: ${{ secrets.NIGHTLY_PAT }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          token="${PAT:-$TOKEN}"
-          [ -n "$PAT" ] || echo "::warning::No NIGHTLY_PAT: the tag may be pushed, but a push by the GITHUB_TOKEN starts no other workflow. See the next step if the push reports nothing."
-          repo="https://oauth2:$token@github.com/$GITHUB_REPOSITORY.git"
-          if ! git push "$repo" "HEAD:refs/tags/${{ steps.tag.outputs.tag }}" >"$RUNNER_TEMP/push" 2>&1; then
-            sed "s|https://[^@]*@|https://|" "$RUNNER_TEMP/push"
-            exit 1
-          fi
-          echo "Pushed ${{ steps.tag.outputs.tag }}: the Release workflow is building it."
+      - name: Push the tag
+        run: git push origin "HEAD:refs/tags/${{ steps.tag.outputs.tag }}"
 
-      - name: Did the push start the Release workflow?
-        # without a PAT the tag is pushed, but a push by the GITHUB_TOKEN starts no other workflow
-        if: ${{ steps.skip.outputs.skip == 'false' }}
-        run: |
-          [ -n "$NIGHTLY_PAT" ] || {
-            echo '::error::The tag was pushed with the GITHUB_TOKEN, which starts no other workflow. To automate the nightly: create a fine-grained personal access token (read/write Contents, this repository only) and add it as the secret NIGHTLY_PAT.'
-            exit 1
-          }
+      - name: Dispatch the release on the tag
         env:
-          NIGHTLY_PAT: ${{ secrets.NIGHTLY_PAT }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
 
       - name: Summarize
         run: |
-          echo "**${{ steps.tag.outputs.tag }}** tagged: the Release workflow builds it into a draft pre-release titled \"ProCraft ${{ steps.tag.outputs.tag }} (nightly)\"." >>"$GITHUB_STEP_SUMMARY"
+          echo "**${{ steps.tag.outputs.tag }}** tagged and dispatched to the Release workflow." >>"$GITHUB_STEP_SUMMARY"

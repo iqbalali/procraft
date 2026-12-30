@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ARTWORK_FILE: &str = "artwork.json";
@@ -31,7 +31,7 @@ const DELETED: &str = ".deleted";
 /// How long nothing in a folder an import noted (see [`MAKING`]) must have changed before the gallery
 /// takes it away half made, its note held by no run of the app (see [`sweep_imports`]): a day.
 const IMPORT_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
-const STACK_FILE: &str = "stack.json";
+pub(crate) const STACK_FILE: &str = "stack.json";
 /// The folders' order, one name a line, first first.
 const ORDER_FILE: &str = "order.txt";
 /// A file an import keeps in the folder it is making an artwork in until it is done, saying which
@@ -1041,6 +1041,7 @@ pub struct ArtworkStore {
     root: PathBuf,
     /// A stack emptied stays, as the phone app keeps it ("0 artworks"); otherwise it goes.
     keep_empty: bool,
+    plugins: Mutex<Weak<crate::Plugins>>,
 }
 
 /// The gallery's folder an artwork saved in `dir` is in: the folder it is in, or that folder's if
@@ -1051,10 +1052,69 @@ pub(crate) fn root_of(dir: &Path) -> Option<PathBuf> {
 }
 
 impl ArtworkStore {
+    /// Delete only the revision observed by a sync operation.
+    pub(crate) fn delete_revision(&self, dir: &Path, revision: &str) -> Result<(), &'static str> {
+        let _keeping = keeping();
+        if crate::folders::revision_of(dir).as_deref() != Some(revision) {
+            return Err("changed");
+        }
+        if self.delete(dir.to_string_lossy().into_owned()) { Ok(()) } else { Err("failed") }
+    }
+
+    pub(crate) fn delete_empty_stack(&self, dir: &Path, name: &str) -> Result<(), &'static str> {
+        let _keeping = keeping();
+        let data = fs::read(dir.join(STACK_FILE)).map_err(|_| "missing")?;
+        let value: serde_json::Value = serde_json::from_slice(&data).map_err(|_| "failed")?;
+        if value.get("name").and_then(serde_json::Value::as_str).unwrap_or("Stack") != name {
+            return Err("changed");
+        }
+        let entries = fs::read_dir(dir).map_err(|_| "failed")?;
+        for entry in entries {
+            let entry = entry.map_err(|_| "failed")?;
+            if entry.file_name() != STACK_FILE && entry.file_name() != ORDER_FILE {
+                return Err("changed");
+            }
+        }
+        if self.delete(dir.to_string_lossy().into_owned()) { Ok(()) } else { Err("failed") }
+    }
+
     /// The artworks kept in `root`, read as they are (nothing swept up: for reading and adding to
     /// a gallery the app has open already).
     pub(crate) fn reading(root: PathBuf) -> ArtworkStore {
-        ArtworkStore { root, keep_empty: false }
+        ArtworkStore { root, keep_empty: false, plugins: Mutex::new(Weak::new()) }
+    }
+
+    pub(crate) fn reading_keeping_empty(root: PathBuf) -> ArtworkStore {
+        ArtworkStore { keep_empty: true, ..Self::reading(root) }
+    }
+
+    pub(crate) fn watch_with(&self, plugins: Weak<crate::Plugins>) {
+        *self.plugins.lock().unwrap_or_else(|e| e.into_inner()) = plugins;
+    }
+
+    fn changed_artwork(&self, dir: &Path) {
+        let plugins = self.plugins.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(plugins) = plugins {
+            plugins.gallery_artwork_saved(dir);
+        }
+    }
+
+    fn changed_empty_stack(&self, dir: &Path) {
+        let plugins = self.plugins.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(plugins) = plugins {
+            plugins.gallery_stack_changed(dir);
+        }
+    }
+
+    fn deletion_ids(&self, dir: &Path) -> Vec<String> {
+        if dir.join(STACK_FILE).is_file() {
+            folders(dir).into_iter().filter(|path| path.join(ARTWORK_FILE).is_file())
+                .map(|path| crate::folders::folder_name(&path)).collect()
+        } else if dir.join(ARTWORK_FILE).is_file() {
+            vec![crate::folders::folder_name(dir)]
+        } else {
+            Vec::new()
+        }
     }
 
     fn opened(root: String, keep_empty: bool) -> Arc<ArtworkStore> {
@@ -1075,7 +1135,7 @@ impl ArtworkStore {
                 log::warn!("removing what was deleted before: {e}");
             }
         }
-        ArtworkStore { root, keep_empty: false }
+        ArtworkStore { root, keep_empty: false, plugins: Mutex::new(Weak::new()) }
     }
 
     fn at(&self, folder: Option<String>) -> PathBuf {
@@ -1212,14 +1272,25 @@ impl ArtworkStore {
             let _ = fs::remove_dir_all(&dir);
             return dir;
         }
+        let mut moved_artworks = Vec::new();
         for a in artworks {
-            let _ = fs::rename(a, dir.join(name_of(a)));
+            let to = dir.join(name_of(a));
+            if fs::rename(a, &to).is_ok() {
+                moved_artworks.push(to);
+            }
         }
         write_order(&dir, &inside);
         let mut rest: Vec<String> = before.iter().filter(|n| !names.contains(n)).cloned().collect();
         rest.push(name_of(&dir));
         let to = before.iter().take(at).filter(|n| !names.contains(n)).count();
         write_order(&self.root, &moved(&rest, &name_of(&dir), to as i64));
+        drop(_keeping);
+        if moved_artworks.is_empty() && self.keep_empty {
+            self.changed_empty_stack(&dir);
+        }
+        for artwork in moved_artworks {
+            self.changed_artwork(&artwork);
+        }
         dir
     }
 }
@@ -1290,6 +1361,8 @@ impl ArtworkStore {
     /// stays whole, and what is left when the app ends meanwhile goes as the gallery next opens.
     pub fn delete(&self, dir: String) -> bool {
         let path = Path::new(&dir);
+        let documents = self.deletion_ids(path);
+        let stacks = self.deletion_stacks(dir.clone());
         // (in the gallery's own folder, out of a stack too: the one place looked in as it opens)
         let gone = self.root.join(format!(".{}{DELETED}", fresh_name()));
         let moved = {
@@ -1303,9 +1376,38 @@ impl ArtworkStore {
             log::warn!("not deleted, kept as it was: {dir}: {e}");
             return false;
         }
+        self.notify_deleted_entries(documents, stacks);
         crate::project::cut_short::step();
         remove_deleted(&gone);
         true
+    }
+
+    /// Artwork ids in an entry about to be moved to the system trash.
+    pub fn deletion_documents(&self, dir: String) -> Vec<String> {
+        self.deletion_ids(Path::new(&dir))
+    }
+
+    /// The stack deleted or potentially emptied by an entry about to be moved to the system trash.
+    pub fn deletion_stacks(&self, dir: String) -> Vec<String> {
+        let path = Path::new(&dir);
+        let stack = if path.join(STACK_FILE).is_file() { Some(path) } else { path.parent() };
+        stack.filter(|path| path.join(STACK_FILE).is_file()).map(crate::folders::folder_name).into_iter().collect()
+    }
+
+    /// Notify plugins after the system trash successfully takes an entry.
+    pub fn notify_deleted(&self, documents: Vec<String>) {
+        self.notify_deleted_entries(documents, Vec::new());
+    }
+
+    /// Notify plugins after the system trash successfully takes artworks or stacks.
+    pub fn notify_deleted_entries(&self, documents: Vec<String>, stacks: Vec<String>) {
+        if documents.is_empty() && stacks.is_empty() {
+            return;
+        }
+        let plugins = self.plugins.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(plugins) = plugins {
+            plugins.gallery_deleted(&documents, &stacks);
+        }
     }
 
     /// Deletes each of the artworks and stacks in `dirs` (see [`ArtworkStore::delete`]), going on past
@@ -1393,6 +1495,16 @@ impl ArtworkStore {
         let order: Vec<String> = self.order(&at).into_iter().filter(|n| *n != name_of(&copy)).collect();
         let place = order.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
         write_order(&at, &moved(&order, &name_of(&copy), place as i64));
+        drop(_keeping);
+        if copy.join(STACK_FILE).is_file() {
+            for entry in self.entries(&copy) {
+                if let GalleryEntry::Artwork { artwork } = entry {
+                    self.changed_artwork(Path::new(&artwork.dir));
+                }
+            }
+        } else {
+            self.changed_artwork(&copy);
+        }
         copy.to_string_lossy().into_owned()
     }
 
@@ -1403,10 +1515,20 @@ impl ArtworkStore {
         let _keeping = keeping();
         let dir = PathBuf::from(dir);
         let into = into.map_or_else(|| self.parent_of(&dir), PathBuf::from);
-        if dir.parent() != Some(into.as_path()) && fs::rename(&dir, into.join(name_of(&dir))).is_err() {
-            return;
-        }
+        let moved_to = if dir.parent() != Some(into.as_path()) {
+            let dest = into.join(name_of(&dir));
+            if fs::rename(&dir, &dest).is_err() {
+                return;
+            }
+            Some(dest)
+        } else {
+            None
+        };
         write_order(&into, &moved(&self.order(&into), &name_of(&dir), to));
+        drop(_keeping);
+        if let Some(dest) = moved_to {
+            self.changed_artwork(&dest);
+        }
     }
 
     /// The artwork in `dir` (from the gallery) dropped onto `onto`: an artwork makes a stack with
@@ -1415,6 +1537,7 @@ impl ArtworkStore {
         let _keeping = keeping();
         let (dir, onto) = (PathBuf::from(dir), PathBuf::from(onto));
         if !onto.join(STACK_FILE).is_file() {
+            drop(_keeping);
             self.make_stack(&[dir, onto.clone()], Some(&onto));
             return;
         }
@@ -1425,6 +1548,8 @@ impl ArtworkStore {
         let mut order = vec![name_of(&dir)];
         order.extend(inside);
         write_order(&onto, &order);
+        drop(_keeping);
+        self.changed_artwork(&onto.join(name_of(&dir)));
     }
 
     /// The artwork in `dir` named `name`.
@@ -1432,21 +1557,29 @@ impl ArtworkStore {
         let file = Path::new(&dir).join(ARTWORK_FILE);
         let Some(mut json) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         else {
+            log::warn!("renaming artwork: {} couldn't be read", file.display());
             return;
         };
         if let Some(o) = json.as_object_mut() {
             // (a change of it, as a plugin's folder counts them: see `ArtworkFile::changes`)
-            if o.get("name").and_then(serde_json::Value::as_str) != Some(name.trim()) {
-                let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                o.insert("changes".into(), changes.saturating_add(1).into());
+            if o.get("name").and_then(serde_json::Value::as_str) == Some(name.trim()) {
+                return;
             }
+            let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            o.insert("changes".into(), changes.saturating_add(1).into());
             o.insert("name".into(), name.trim().into());
             // written whole or not at all: cut short, the artwork couldn't be opened
             let text = json.to_string();
-            let _ = crate::project::write_atomically(&file, |p| {
+            let result = crate::project::write_atomically(&file, |p| {
                 crate::storage::write(p, &text)
                     .map_err(|e| crate::project::file_error(crate::message!("renaming the artwork"), e))
             });
+            match result {
+                Ok(()) => self.changed_artwork(Path::new(&dir)),
+                Err(e) => log::warn!("{e}"),
+            }
+        } else {
+            log::warn!("renaming artwork: {} has no document object", file.display());
         }
     }
 
@@ -1469,6 +1602,7 @@ impl ArtworkStore {
             dirs.iter().map(PathBuf::from).filter(|d| self.parent_of(d) == self.root).map(|d| name_of(&d)).collect();
         let picked: Vec<PathBuf> = order.iter().filter(|n| wanted.contains(n)).map(|n| self.root.join(n)).collect();
         let Some(into) = picked.iter().find(|p| p.join(STACK_FILE).is_file()).cloned() else {
+            drop(_keeping);
             return self.make_stack(&picked, None).to_string_lossy().into_owned();
         };
         // each moved whole or left where it is (a folder of that name there already, or a move
@@ -1478,16 +1612,23 @@ impl ArtworkStore {
             !to.exists() && fs::rename(from, &to).is_ok()
         };
         let mut inside: Vec<String> = Vec::new();
+        let mut moved_artworks = Vec::new();
         for p in &picked {
             if *p == into {
                 inside.extend(self.order(p));
             } else if p.join(STACK_FILE).is_file() {
-                inside.extend(self.order(p).into_iter().filter(|name| take_in(&p.join(name))));
+                for name in self.order(p) {
+                    if take_in(&p.join(&name)) {
+                        moved_artworks.push(into.join(&name));
+                        inside.push(name);
+                    }
+                }
                 // emptied: no artwork's folder left in it
                 if folders(p).is_empty() {
                     let _ = fs::remove_dir_all(p);
                 }
             } else if take_in(p) {
+                moved_artworks.push(into.join(name_of(p)));
                 inside.push(name_of(p));
             }
         }
@@ -1498,12 +1639,35 @@ impl ArtworkStore {
         let to = order.iter().take(at).filter(|n| !picked.iter().any(|p| name_of(p) == **n)).count();
         let rest: Vec<String> = order.iter().filter(|n| !gone(n)).cloned().collect();
         write_order(&self.root, &moved(&rest, &name_of(&into), to as i64));
+        drop(_keeping);
+        for artwork in moved_artworks {
+            self.changed_artwork(&artwork);
+        }
         into.to_string_lossy().into_owned()
     }
 
     /// The stack in `dir` named `name` ("Stack" if it is empty).
     pub fn rename_stack(&self, dir: String, name: String) {
-        write_stack_name(Path::new(&dir), &name);
+        let dir = Path::new(&dir);
+        let named = if name.trim().is_empty() { STACK } else { name.trim() };
+        let was = fs::read(dir.join(STACK_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|j| j.get("name").and_then(serde_json::Value::as_str).map(str::to_owned));
+        if was.as_deref() == Some(named) {
+            return;
+        }
+        if write_stack_name(dir, name.as_str()) {
+            let entries = self.entries(dir);
+            if entries.is_empty() && self.keep_empty {
+                self.changed_empty_stack(dir);
+            }
+            for entry in entries {
+                if let GalleryEntry::Artwork { artwork } = entry {
+                    self.changed_artwork(Path::new(&artwork.dir));
+                }
+            }
+        }
     }
 
     /// Looks for artworks the gallery can't show and puts them in a new stack, "Recovered

@@ -27,6 +27,7 @@ struct Doc {
 struct Fake {
     docs: Mutex<Vec<Doc>>,
     busy: Mutex<bool>,
+    stacks: Mutex<Vec<StackEntry>>,
 }
 
 impl Fake {
@@ -41,7 +42,7 @@ impl Fake {
                 stack: None,
             })
             .collect();
-        Fake { docs: Mutex::new(docs), busy: Mutex::new(false) }
+        Fake { docs: Mutex::new(docs), busy: Mutex::new(false), stacks: Mutex::new(Vec::new()) }
     }
 
     fn entry(d: &Doc) -> DocumentEntry {
@@ -128,15 +129,74 @@ impl DocumentAccess for Fake {
     fn reorder(&self, document: &str, stack: Option<&str>, at: i64) -> Result<(), DocumentError> {
         let mut docs = self.docs.lock().unwrap();
         let now = docs.iter().position(|d| d.id == document).ok_or(DocumentError::NotFound(document.into()))?;
-        if let Some(stack) = stack {
-            if !docs.iter().any(|d| d.stack.as_deref() == Some(stack)) {
-                return Err(DocumentError::NotFound(format!("no stack `{stack}`")));
+        match stack {
+            // (`` (empty): out of the stack)
+            Some("") => docs[now].stack = None,
+            Some(stack) => {
+                if !docs.iter().any(|d| d.stack.as_deref() == Some(stack)) {
+                    return Err(DocumentError::NotFound(format!("no stack `{stack}`")));
+                }
+                docs[now].stack = Some(stack.to_owned());
             }
-            docs[now].stack = Some(stack.to_owned());
+            None => {}
         }
         let doc = docs.remove(now);
         let at = at.clamp(0, docs.len() as i64) as usize;
         docs.insert(at, doc);
+        Ok(())
+    }
+
+    fn stacks(&self) -> Result<Vec<StackEntry>, DocumentError> {
+        Ok(self.stacks.lock().unwrap().clone())
+    }
+
+    fn make_stack(&self, documents: &[&str], name: Option<&str>, at: Option<i64>) -> Result<StackEntry, DocumentError> {
+        let mut docs = self.docs.lock().unwrap();
+        let mut stacks = self.stacks.lock().unwrap();
+        for id in documents {
+            if !docs.iter().any(|d| &d.id == id) {
+                return Err(DocumentError::NotFound(format!("no document `{id}`")));
+            }
+        }
+        let entry = StackEntry { stack: format!("s{}", stacks.len() + 1), name: name.unwrap_or("Stack").to_owned() };
+        for d in docs.iter_mut() {
+            if documents.contains(&d.id.as_str()) {
+                d.stack = Some(entry.stack.clone());
+            }
+        }
+        let at = at.unwrap_or(stacks.len() as i64).clamp(0, stacks.len() as i64) as usize;
+        stacks.insert(at, entry.clone());
+        Ok(entry)
+    }
+
+    fn rename_stack(&self, stack: &str, name: &str) -> Result<(), DocumentError> {
+        let mut stacks = self.stacks.lock().unwrap();
+        let one = stacks
+            .iter_mut()
+            .find(|s| s.stack == stack)
+            .ok_or_else(|| DocumentError::NotFound(format!("no stack `{stack}`")))?;
+        one.name = name.to_owned();
+        Ok(())
+    }
+}
+
+/// An app with nothing but the trait's own methods: the stacks answer `unsupported`.
+struct Bare;
+
+impl DocumentAccess for Bare {
+    fn list(&self) -> Result<Vec<DocumentEntry>, DocumentError> {
+        Ok(Vec::new())
+    }
+
+    fn export(&self, _: Option<&str>, _: &str, _: &Path) -> Result<Exported, DocumentError> {
+        Err(DocumentError::Unsupported("no".into()))
+    }
+
+    fn import(&self, _: &Path, _: &str, _: Placing<'_>, _: Naming<'_>) -> Result<DocumentEntry, DocumentError> {
+        Err(DocumentError::Unsupported("no".into()))
+    }
+
+    fn reorder(&self, _: &str, _: Option<&str>, _: i64) -> Result<(), DocumentError> {
         Ok(())
     }
 }
@@ -374,4 +434,61 @@ fn a_document_is_moved_in_the_gallery_or_into_a_stack() {
     assert_eq!(call("gallery.move", &none, Some(&app), &at).map_err(|e| e.code), Err("not_found"));
     let missing = json!({ "document": "a1" });
     assert_eq!(call("gallery.move", &missing, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+}
+
+#[test]
+fn a_stack_is_made_named_listed_and_left_again() {
+    let app = Fake::with(&[("a1", "Cat", "meow"), ("a2", "Dog", "woof"), ("a3", "Bird", "tweet")]);
+    let f = Folders::new("stack");
+    let (data, scratch) = (f.data(), f.scratch());
+    let at = at!(f, data, scratch);
+    // made of two, named
+    let made =
+        call("gallery.stack", &json!({ "documents": ["a1", "a2"], "name": "Sketched" }), Some(&app), &at).unwrap();
+    assert_eq!(made, json!({ "stack": "s1", "name": "Sketched" }));
+    // listed, and its documents in it
+    assert_eq!(
+        call("gallery.stacks", &json!({}), Some(&app), &at).unwrap(),
+        json!([{ "stack": "s1", "name": "Sketched" }])
+    );
+    let listed = call("gallery.list", &json!({}), Some(&app), &at).unwrap();
+    assert_eq!(listed[0]["stack"], "s1");
+    assert_eq!(listed[1]["stack"], "s1");
+    assert_eq!(listed[2]["stack"], Value::Null);
+    // out of it again, and back in at its end
+    call("gallery.move", &json!({ "document": "a1", "at": 0, "stack": "" }), Some(&app), &at).unwrap();
+    assert_eq!(call("gallery.list", &json!({ "document": "a1" }), Some(&app), &at).unwrap()[0]["stack"], Value::Null);
+    call("gallery.move", &json!({ "document": "a1", "at": 9, "stack": "s1" }), Some(&app), &at).unwrap();
+    assert_eq!(call("gallery.list", &json!({ "document": "a1" }), Some(&app), &at).unwrap()[0]["stack"], "s1");
+    // named again
+    call("gallery.rename_stack", &json!({ "stack": "s1", "name": "Drafts" }), Some(&app), &at).unwrap();
+    assert_eq!(call("gallery.stacks", &json!({}), Some(&app), &at).unwrap()[0]["name"], "Drafts");
+    // at the front of the stacks' order
+    call("gallery.stack", &json!({ "documents": ["a3"], "at": 0 }), Some(&app), &at).unwrap();
+    let stacks = call("gallery.stacks", &json!({}), Some(&app), &at).unwrap();
+    assert_eq!((stacks[0]["stack"].as_str(), stacks[1]["name"].as_str()), (Some("s2"), Some("Drafts")));
+    // what isn't so: no such document or stack, none to hold, the arguments not as asked
+    let none = json!({ "documents": ["zz"] });
+    assert_eq!(call("gallery.stack", &none, Some(&app), &at).map_err(|e| e.code), Err("not_found"));
+    let empty = json!({ "documents": [] });
+    assert_eq!(call("gallery.stack", &empty, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+    let missing = json!({ "name": "X" });
+    assert_eq!(call("gallery.stack", &missing, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+    let bad = json!({ "documents": ["a1", 3] });
+    assert_eq!(call("gallery.stack", &bad, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+    let no_stack = json!({ "stack": "s9", "name": "X" });
+    assert_eq!(call("gallery.rename_stack", &no_stack, Some(&app), &at).map_err(|e| e.code), Err("not_found"));
+    let no_name = json!({ "stack": "s1" });
+    assert_eq!(call("gallery.rename_stack", &no_name, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+    // an app with nothing but the trait's own methods: the stacks are unsupported
+    let bare = Bare;
+    assert_eq!(
+        call("gallery.stack", &json!({ "documents": ["a1"] }), Some(&bare), &at).map_err(|e| e.code),
+        Err("unsupported")
+    );
+    assert_eq!(call("gallery.stacks", &json!({}), Some(&bare), &at).map_err(|e| e.code), Err("unsupported"));
+    assert_eq!(
+        call("gallery.rename_stack", &json!({ "stack": "s1", "name": "X" }), Some(&bare), &at).map_err(|e| e.code),
+        Err("unsupported")
+    );
 }

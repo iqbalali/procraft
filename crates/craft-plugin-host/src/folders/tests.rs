@@ -74,7 +74,7 @@ fn a_granted_folder_s_files_are_listed_written_read_and_renamed_and_only_its_own
     let listed = call("files.list", &on(json!({})), &at).unwrap();
     assert_eq!(listed.as_array().map(Vec::len), Some(1));
     // nothing reaches out of the folder, or past what is granted
-    for path in ["../out", "a/b", ".hidden", "", "c:x"] {
+    for path in ["../out", "a/../b", ".hidden", "", "c:x", "a//b"] {
         let refused = call("files.write", &on(json!({ "path": path, "data": "" })), &at);
         assert_eq!(refused.map_err(|e| e.code), Err("bad_arguments"), "{path:?}");
     }
@@ -82,6 +82,29 @@ fn a_granted_folder_s_files_are_listed_written_read_and_renamed_and_only_its_own
     let elsewhere = call("files.list", &json!({ "folder": "f9" }), &at);
     assert_eq!(elsewhere.map_err(|e| e.code), Err("not_found"));
     assert_eq!(call("files.folders", &json!({}), &at), Ok(json!([{ "folder": handle, "label": "Sync" }])));
+    // a file in a folder of the folder's: written (its folders made), listed there, read, renamed
+    // into another of them and out again
+    let written =
+        call("files.write", &on(json!({ "path": "Stacks/Cat.art", "data": crate::text::base64_encode(b"cat") })), &at)
+            .unwrap();
+    assert_eq!(written["name"], "Cat.art");
+    assert_eq!(std::fs::read(folder.join("Stacks").join("Cat.art")).unwrap(), b"cat");
+    let listed = call("files.list", &on(json!({ "path": "Stacks" })), &at).unwrap();
+    assert_eq!(listed.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed[0]["name"], "Cat.art");
+    // the folder's own files, its folders among them (the one made for the file, told by `folder`)
+    let listed = call("files.list", &on(json!({})), &at).unwrap().as_array().cloned().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!((listed[0]["name"].as_str(), listed[0]["folder"].as_bool()), (Some("Dog.art"), Some(false)));
+    assert_eq!((listed[1]["name"].as_str(), listed[1]["folder"].as_bool()), (Some("Stacks"), Some(true)));
+    let read = call("files.read", &on(json!({ "path": "Stacks/Cat.art" })), &at).unwrap();
+    assert_eq!(read["data"].as_str().and_then(crate::text::base64_decode), Some(b"cat".to_vec()));
+    let renamed = call("files.rename", &on(json!({ "path": "Stacks/Cat.art", "to": "Deep/Cat.art" })), &at).unwrap();
+    assert_eq!(renamed["name"], "Cat.art");
+    assert!(folder.join("Deep").join("Cat.art").is_file());
+    // never over one there
+    let over = call("files.rename", &on(json!({ "path": "Deep/Cat.art", "to": "Stacks" })), &at);
+    assert_eq!(over.map_err(|e| e.code), Err("refused"));
     // no file left on its way
     assert!(std::fs::read_dir(&scratch).map(|d| d.count()).unwrap_or(0) == 0);
     // an app with no way into folders, a folder gone
@@ -90,6 +113,31 @@ fn a_granted_folder_s_files_are_listed_written_read_and_renamed_and_only_its_own
     let _ = std::fs::remove_dir_all(&folder);
     assert_eq!(call("files.list", &on(json!({})), &at).map_err(|e| e.code), Err("unreachable"));
     let _ = std::fs::remove_dir_all(&store);
+}
+
+#[test]
+fn removing_a_granted_file_checks_its_stamp_and_never_removes_directories() {
+    let folder = dir("remove-guarded");
+    let location = folder.to_string_lossy().into_owned();
+    std::fs::create_dir(folder.join("Stack")).unwrap();
+    std::fs::write(folder.join("Stack/Cat.art"), b"cat").unwrap();
+    let entry = PlainFolderAccess.list_at(&location, "Stack").unwrap().remove(0);
+    assert!(PlainFolderAccess.remove(&location, "Stack/Cat.art", entry.size + 1, entry.modified_ms).is_err());
+    assert!(folder.join("Stack/Cat.art").exists());
+    assert!(PlainFolderAccess.remove(&location, "Stack", 0, entry.modified_ms).is_err());
+    assert!(PlainFolderAccess.remove(&location, "../outside", entry.size, entry.modified_ms).is_err());
+    #[cfg(unix)]
+    {
+        let outside = dir("remove-outside");
+        std::fs::write(outside.join("Cat.art"), b"cat").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("Link")).unwrap();
+        assert!(PlainFolderAccess.remove(&location, "Link/Cat.art", entry.size, entry.modified_ms).is_err());
+        assert!(outside.join("Cat.art").exists());
+        let _ = std::fs::remove_dir_all(outside);
+    }
+    assert!(PlainFolderAccess.remove(&location, "Stack/Cat.art", entry.size, entry.modified_ms).is_ok());
+    assert!(!folder.join("Stack/Cat.art").exists());
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[test]

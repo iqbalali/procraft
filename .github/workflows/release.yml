@@ -29,16 +29,14 @@
 #                                                 user's own Apple ID
 #   SHA256SUMS.txt                                each file's SHA-256
 #
-# The Mac and iPad files are built on the public repository alone (a private one pays for macOS
-# runners' minutes, ten times Linux's), and only once the repository's variables RELEASE_MAC and
-# RELEASE_IPAD are true. While they are new, their failing leaves their files out rather than
-# holding up the release; so do Windows on ARM's and Linux on ARM's (also built on the public
-# repository alone).
+# On public repositories nightlies require the Mac and iPad files. For other releases those builds
+# are controlled by RELEASE_MAC and RELEASE_IPAD and remain optional. Windows on ARM and Linux on
+# ARM remain optional.
 #
 # A nightly: push a tag v<version>-nightly.<YYYYMMDD>.<n>, the version in gradle.properties, the day
 # it is built and that day's build number, 1 for the first (`git tag v0.0.8-beta-nightly.20261205.1`
-# and push it). It is built as a release is, every platform, with the release key, and drafted the
-# same way, but as a pre-release (never the latest) titled "ProCraft <tag> (nightly)", whose notes
+# and push it). It is built as a release is, every platform, with the release key, and published
+# as a pre-release (never the latest) titled "ProCraft <tag> (nightly)", whose notes
 # the run writes itself: one line linking to the commits since the tag before it, a nightly or a
 # release (packaging/nightly-notes.sh). Its files are procraft-<version>-nightly.<date>.<n>-...
 # gradle.properties keeps <version> and the version code: only the build carries the nightly's
@@ -75,7 +73,30 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
+  signing-preflight:
+    name: Check Android release signing
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require signing secrets for a tag
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          KEYSTORE: ${{ secrets.PROCRAFT_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.PROCRAFT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PROCRAFT_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PROCRAFT_KEY_PASSWORD }}
+        run: |
+          missing=()
+          [ -n "$KEYSTORE" ] || missing+=(PROCRAFT_KEYSTORE_BASE64)
+          [ -n "$STORE_PASSWORD" ] || missing+=(PROCRAFT_KEYSTORE_PASSWORD)
+          [ -n "$KEY_ALIAS" ] || missing+=(PROCRAFT_KEY_ALIAS)
+          [ -n "$KEY_PASSWORD" ] || missing+=(PROCRAFT_KEY_PASSWORD)
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "::error::Missing Android signing secrets: ${missing[*]}"
+            exit 1
+          fi
+
   stock-quick-looks:
+    needs: signing-preflight
     name: Render bundled brush previews
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -291,9 +312,7 @@ jobs:
   macos:
     needs: stock-quick-looks
     name: Desktop (macos-universal)
-    # only once the Mac app is to ship: the repository's variable RELEASE_MAC set to true
-    if: ${{ !github.event.repository.private && vars.RELEASE_MAC == 'true' }}
-    continue-on-error: true
+    if: ${{ !github.event.repository.private && (contains(github.ref_name, '-nightly.') || vars.RELEASE_MAC == 'true') }}
     # (an Intel Mac makes the same app, and is free when the Apple silicon ones are all taken)
     runs-on: macos-15-intel
     env:
@@ -355,9 +374,7 @@ jobs:
   ipados:
     needs: stock-quick-looks
     name: iPadOS (IPA)
-    # released once the repository's variable RELEASE_IPAD is true; built on manual runs always
-    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
-    continue-on-error: true
+    if: ${{ !github.event.repository.private && (contains(github.ref_name, '-nightly.') || github.event_name == 'workflow_dispatch' || vars.RELEASE_IPAD == 'true') }}
     # (an Intel Mac makes the same app, and is free when the Apple silicon ones are all taken)
     runs-on: macos-15-intel
     env:
@@ -402,7 +419,7 @@ jobs:
         # manual runs only, never released: it installs on the profile's devices alone. Without
         # the secrets (forks, before they are set) nothing is signed; a failed signing leaves the
         # unsigned .ipa as it is
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type != 'tag' }}
         continue-on-error: true
         env:
           VERSION: ${{ steps.v.outputs.version }}
@@ -425,7 +442,7 @@ jobs:
       # kept apart from the release files, and briefly: it carries the team's certificate and the
       # profile's device list
       - uses: actions/upload-artifact@v4
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type != 'tag' }}
         with:
           name: ipados-signed-for-testers
           path: signed/*
@@ -550,9 +567,8 @@ jobs:
   release:
     name: GitHub Release
     needs: [apk, desktop, windows-arm64, linux-aarch64, macos, ipados]
-    # the Mac, iPad, Windows on ARM and Linux on ARM jobs may have been skipped (a private
-    # repository, their variables unset) or left out their files
-    if: ${{ github.ref_type == 'tag' && !cancelled() && needs.apk.result == 'success' && needs.desktop.result == 'success' }}
+    # Nightlies must include all requested platforms; optional ARM jobs may be skipped or fail.
+    if: ${{ github.ref_type == 'tag' && !cancelled() && needs.apk.result == 'success' && needs.desktop.result == 'success' && (needs.apk.outputs.prerelease != 'true' || (needs.macos.result == 'success' && needs.ipados.result == 'success')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -575,17 +591,21 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Check nightly installers
+        if: ${{ needs.apk.outputs.prerelease == 'true' }}
+        run: bash packaging/check-nightly-assets.sh dist "${GITHUB_REF_NAME#v}"
+
       - name: Checksums
         run: (cd dist && sha256sum -- * >SHA256SUMS.txt && cat SHA256SUMS.txt >>"$GITHUB_STEP_SUMMARY")
 
-      - name: Draft the release
+      - name: Publish the nightly or draft the release
         run: |
           if [ "$PRERELEASE" = true ]; then
             # a nightly: a pre-release, never the latest, its notes the one line linking to the
             # commits since the tag before it
             bash packaging/nightly-notes.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
-            gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
-            echo "Draft pre-release **$GITHUB_REF_NAME** is ready, its notes written: publish it." >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$GITHUB_REF_NAME" --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Nightly pre-release **$GITHUB_REF_NAME** is published." >>"$GITHUB_STEP_SUMMARY"
           else
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
             echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"

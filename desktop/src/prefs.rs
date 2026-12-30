@@ -217,7 +217,9 @@ impl Prefs {
         // the folders picked for plugins are plain folders here; files made for them first in a
         // folder of the app's own
         let work = crate::files::app_dir().join("folder-work").to_string_lossy().into_owned();
-        p.plugins.use_folder_access(Arc::new(procraft_core::PlainFolderAccess), work);
+        let access = Arc::new(procraft_core::PlainFolderAccess);
+        p.plugins.use_folder_access(Arc::clone(&access) as Arc<dyn procraft_core::FolderAccess>, work);
+        p.plugins.use_path_access(Arc::clone(&access) as Arc<dyn procraft_core::PathFolderAccess>);
         let text = crate::kept_files::read("interface").unwrap_or_default();
         for line in text.lines() {
             let Some((name, value)) = line.split_once(' ') else { continue };

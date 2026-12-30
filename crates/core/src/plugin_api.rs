@@ -465,12 +465,31 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             run_app_command(state, &format!("tool.{tool}"), &Value::Null)
         }
         "ui.menu_item" => ui_menu_item(state, &args),
+        "ui.action_badge" => {
+            let key = format!("{}.{}", state.shared.id, text(&args, "id")?);
+            let pending = args.get("pending").and_then(Value::as_bool)
+                .ok_or_else(|| ApiError::bad("`pending` must be a boolean"))?;
+            {
+                let mut registry = state.shared.registry();
+                if !registry.menu_items.iter().any(|item| item.action.key == key) {
+                    return Err(ApiError::not_found("no such menu item"));
+                }
+                if pending {
+                    registry.badged_actions.insert(key);
+                } else {
+                    registry.badged_actions.remove(&key);
+                }
+            }
+            mark(state);
+            Ok(json!({}))
+        }
         "ui.remove_menu_item" => {
             let key = format!("{}.{}", state.shared.id, text(&args, "id")?);
             let removed = {
                 let mut registry = state.shared.registry();
                 let before = registry.menu_items.len();
                 registry.menu_items.retain(|m| m.action.key != key);
+                registry.badged_actions.remove(&key);
                 registry.menu_items.len() != before
             };
             mark(state);
@@ -570,9 +589,15 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
                 bits |= event.ok_or_else(|| ApiError::bad(format!("no event {name}")))?.bit();
             }
             let now = state.shared.events();
+            let was = now;
             state.shared.set_events(if method == "events.subscribe" { now | bits } else { now & !bits });
             if let Some(plugins) = state.shared.plugins.upgrade() {
                 plugins.rehook_v2();
+            }
+            // the app started, everything of it ready: told as it is first asked for (the plugin
+            // asks again as its settings change; the app started once)
+            if method == "events.subscribe" && bits & PluginEvent::AppStart.bit() != 0 && was & PluginEvent::AppStart.bit() == 0 {
+                state.shared.post_event(PluginEvent::AppStart, &json!({}));
             }
             Ok(json!({}))
         }
@@ -590,7 +615,7 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
                 state.shared.kept.lock().map(|k| k.storage.keys().cloned().collect()).unwrap_or_default();
             Ok(json!(keys))
         }
-        "files.read" | "files.write" | "files.list" | "files.rename" if arg(&args, "folder").is_some() => {
+        "files.read" | "files.write" | "files.list" | "files.rename" | "files.remove" if arg(&args, "folder").is_some() => {
             not_counted(state, |state| folder_call(state, method, &args))
         }
         "files.folders" | "files.note" | "files.set_note" => folder_call(state, method, &args),
@@ -598,7 +623,71 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             state.before_long_call();
             not_counted(state, |state| folder_call(state, method, &args))
         }
-        "gallery.list" => not_counted(state, |state| documents_call(state, method, &args)),
+        "files.digest" => {
+            state.before_long_call();
+            not_counted(state, |state| folder_digest(state, &args))
+        }
+        "gallery.contains" => {
+            let id = text(&args, "document")?;
+            if !craft_plugin_host::folders::plain_name(id) {
+                return Err(ApiError::bad("`document` isn't an artwork id"));
+            }
+            let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+            let root = plugins.folders().gallery().ok_or_else(|| ApiError::unsupported("the gallery wasn't read yet"))?;
+            let exists = |path: &std::path::Path| path.try_exists().map_err(|e| ApiError::refused(e.to_string()));
+            let mut found = exists(&root.join(id))?;
+            if !found {
+                let entries = std::fs::read_dir(&root).map_err(|e| ApiError::refused(e.to_string()))?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| ApiError::refused(e.to_string()))?;
+                    if entry.file_name().to_string_lossy().starts_with('.') {
+                        continue;
+                    }
+                    if entry.file_type().map_err(|e| ApiError::refused(e.to_string()))?.is_dir()
+                        && exists(&entry.path().join(id))?
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            Ok(json!({ "present": found }))
+        }
+        "gallery.delete_revision" => {
+            let id = text(&args, "document")?;
+            let revision = text(&args, "revision")?;
+            let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+            let root = plugins.folders().gallery().ok_or_else(|| ApiError::unsupported("the gallery wasn't read yet"))?;
+            let dir = crate::folders::find_artwork(&root, id)
+                .ok_or_else(|| ApiError::not_found("the artwork isn't in the gallery"))?;
+            let store = crate::gallery::ArtworkStore::reading_keeping_empty(root);
+            match crate::folders::unless_in_use(&dir, || store.delete_revision(&dir, revision)) {
+                None => Err(ApiError::new("busy", "the artwork is open")),
+                Some(Err("changed")) => Err(ApiError::new("changed", "the artwork changed")),
+                Some(Err(_)) => Err(ApiError::refused("the artwork couldn't be deleted")),
+                Some(Ok(())) => Ok(json!({})),
+            }
+        }
+        "gallery.delete_empty_stack" => {
+            let id = text(&args, "stack")?;
+            let name = text(&args, "name")?;
+            if !craft_plugin_host::folders::plain_name(id) {
+                return Err(ApiError::bad("`stack` isn't a stack id"));
+            }
+            let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+            let root = plugins.folders().gallery().ok_or_else(|| ApiError::unsupported("the gallery wasn't read yet"))?;
+            let dir = root.join(id);
+            let store = crate::gallery::ArtworkStore::reading_keeping_empty(root);
+            match store.delete_empty_stack(&dir, name) {
+                Err("missing") => Err(ApiError::not_found("the stack isn't in the gallery")),
+                Err("changed") => Err(ApiError::new("changed", "the stack changed or isn't empty")),
+                Err(_) => Err(ApiError::refused("the stack couldn't be deleted")),
+                Ok(()) => Ok(json!({})),
+            }
+        }
+        "gallery.list" | "gallery.move" | "gallery.stacks" | "gallery.stack" | "gallery.rename_stack" => {
+            not_counted(state, |state| documents_call(state, method, &args))
+        }
         "document.export" | "gallery.import" => {
             state.before_long_call();
             not_counted(state, |state| documents_call(state, method, &args))
@@ -1412,7 +1501,8 @@ fn with_folders(state: &HostState, f: impl FnOnce(&craft_plugin_host::folders::F
     let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
     let store = state.shared.store.as_deref().ok_or_else(|| ApiError::unsupported("no plugin folder"))?;
     let grants = plugins.folder_grants(&state.shared.id);
-    let access = plugins.folder_access().map(crate::folders::HostAccess);
+    let access =
+        plugins.folder_access().map(|plain| crate::folders::HostAccess { plain, paths: plugins.folder_path_access() });
     let scratch = store.join(&state.shared.id).join(crate::plugin_file::PASSING);
     let data = data_folder(store, &state.shared.id);
     let at = craft_plugin_host::folders::FolderCall {
@@ -1430,6 +1520,33 @@ fn with_folders(state: &HostState, f: impl FnOnce(&craft_plugin_host::folders::F
 fn folder_call(state: &HostState, method: &str, args: &Value) -> Answer {
     with_folders(state, |at| {
         craft_plugin_host::folders::call(method, args, at).map_err(|e| ApiError::new(e.code, e.message))
+    })
+}
+
+fn content_digest(mut file: impl std::io::Read) -> std::io::Result<u64> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hash = 0x9E37_79B9_7F4A_7C15u64;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        for byte in buffer.iter().take(count) {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    Ok(hash ^ (hash >> 31))
+}
+
+fn folder_digest(state: &HostState, args: &Value) -> Answer {
+    with_folders(state, |at| {
+        let place = craft_plugin_host::folders::Place::of(args, at).map_err(|e| ApiError::new(e.code, e.message))?;
+        let (path, _passing) = place.local(at.scratch).map_err(|e| ApiError::new(e.code, e.message))?;
+        let file = std::fs::File::open(path).map_err(|e| ApiError::refused(e.to_string()))?;
+        let digest = content_digest(file).map_err(|e| ApiError::refused(e.to_string()))?;
+        Ok(json!({ "digest": digest }))
     })
 }
 
@@ -1571,6 +1688,12 @@ pub(crate) fn fetched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_digest_matches_folder_notes_across_multiple_chunks() {
+        assert_eq!(content_digest(&b"cat"[..]).unwrap(), 3614926429796791838);
+        assert_eq!(content_digest(&vec![b'a'; 150_000][..]).unwrap(), 3604223473299198850);
+    }
 
     #[test]
     fn a_setting_s_slider_lifts_and_goes_back_only_as_its_row_says() {

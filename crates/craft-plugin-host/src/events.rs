@@ -46,11 +46,20 @@ pub enum Event {
     /// The view of the document changed (zoomed, turned, moved): `zoom`, `rotation` (degrees),
     /// `x`, `y`. At most one waits, so a plugin is told it at most once a frame.
     ViewChange,
+    /// The app started, everything of it ready (told a plugin that asks for it as it subscribes:
+    /// from its view the app has just started). No fields.
+    AppStart,
+    /// An empty gallery stack was created or renamed: `stack` is the app's id for it.
+    GalleryStackChange,
+    /// Documents deleted from the gallery: `documents` contains their local ids.
+    GalleryDelete,
+    /// The gallery is visible and available to query.
+    GalleryShown,
 }
 
 impl Event {
     /// Every event, in the order of their bits.
-    pub const ALL: [Event; 17] = [
+    pub const ALL: [Event; 21] = [
         Event::StrokeEnd,
         Event::LayerAdd,
         Event::LayerChange,
@@ -68,6 +77,10 @@ impl Event {
         Event::SelectionChange,
         Event::BrushChange,
         Event::ViewChange,
+        Event::AppStart,
+        Event::GalleryStackChange,
+        Event::GalleryDelete,
+        Event::GalleryShown,
     ];
 
     /// Its name, as a plugin subscribes to it and is told it. Never changed.
@@ -90,6 +103,10 @@ impl Event {
             Event::SelectionChange => "selection.change",
             Event::BrushChange => "brush.change",
             Event::ViewChange => "view.change",
+            Event::AppStart => "app.start",
+            Event::GalleryStackChange => "gallery.stack_change",
+            Event::GalleryDelete => "gallery.delete",
+            Event::GalleryShown => "gallery.shown",
         }
     }
 

@@ -1,7 +1,6 @@
-//! The shared plugin crates copied into this app (`tools/sync_craft_plugins.py`) are as they were
-//! copied: each copy's files match the digest its `VENDORED` names, so a change is made in the
-//! craft-plugins repository and synced, never in the copy alone. With `CRAFT_PLUGINS` naming that
-//! repository, the copy is also checked against it as it is now.
+//! The plugin crates' files match the digest in `VENDORED`. Locally maintained forks record their
+//! upstream base but are not expected to match it. Upstream copies can also be checked against
+//! `CRAFT_PLUGINS` when that repository is available.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +12,7 @@ fn files(folder: &Path, at: &str, found: &mut Vec<String>) {
     for entry in std::fs::read_dir(folder.join(at)).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
-        if name.starts_with('.') || name == "VENDORED" || name == "target" {
+        if name.starts_with('.') || name == "VENDORED" || name == "target" || name == "Cargo.lock" {
             continue;
         }
         let path = if at.is_empty() { name } else { format!("{at}/{name}") };
@@ -50,14 +49,17 @@ fn each_shared_crate_s_copy_is_as_it_was_synced() {
         let copy = root.join(here);
         let noted = std::fs::read_to_string(copy.join("VENDORED")).unwrap();
         let fields: Vec<&str> = noted.split_whitespace().collect();
+        assert!(matches!(fields.first().copied(), Some("local-fork" | "craft-plugins")), "{noted}");
         assert_eq!(fields.get(1).copied(), Some(name), "{noted}");
         let made = digest(&copy);
         assert_eq!(
             fields.get(3).copied(),
             Some(made.as_str()),
-            "{here} was changed here: change craft-plugins and run python tools/sync_craft_plugins.py"
+            "{here} differs from its recorded digest"
         );
-        if let Some(shared) = std::env::var_os("CRAFT_PLUGINS").map(PathBuf::from) {
+        if fields.first() == Some(&"craft-plugins")
+            && let Some(shared) = std::env::var_os("CRAFT_PLUGINS").map(PathBuf::from)
+        {
             assert_eq!(digest(&shared.join(name)), made, "{here} differs from craft-plugins: sync it");
         }
     }

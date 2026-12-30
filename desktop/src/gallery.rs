@@ -8,7 +8,7 @@
 use procraft_core::{message, tr, trf};
 
 use crate::scroll::ScrollArea;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,24 @@ const RENAME_RISE_S: f32 = 0.3;
 const RENAME_FADE_S: f32 = 0.15;
 /// Several artworks shared as one PDF from the gallery itself (not a stack) are first named so.
 const GROUP: &str = "Artworks";
+const PUSH_GALLERY: &str = "io.github.artcraftandroid.storage-folder.push_gallery";
+const PULL_GALLERY: &str = "io.github.artcraftandroid.storage-folder.pull_gallery";
+const NOTICE_TIME: Duration = Duration::from_secs(30);
+
+fn gallery_action_icon(key: &str) -> Option<&'static icons::Icon> {
+    match key {
+        PULL_GALLERY => Some(&icons::TAB_IMPORT),
+        PUSH_GALLERY => Some(&icons::TAB_SHARE),
+        _ => None,
+    }
+}
+
+fn gallery_action_width(ui: &Ui, action: &procraft_core::PluginAction) -> f32 {
+    crate::look::layout_no_wrap(ui.painter(), action.label.clone(), Weight::Regular.font(16.0), Color32::WHITE)
+        .size()
+        .x
+        + if gallery_action_icon(&action.key).is_some() { 48.0 } else { 24.0 }
+}
 
 /// What a swipe opened the actions of: an artwork, or a stack (its folder and name) and what is
 /// in it.
@@ -160,6 +178,8 @@ pub enum Asked {
     ScreenSize(Option<String>),
     /// A new artwork of a plugin's kind (`<id>.<key>`), the screen's size, in this folder.
     PluginKind(String, Option<String>),
+    /// A plugin's gallery action.
+    PluginAction(String),
     /// A new artwork of the picture on the system's clipboard (straight RGBA), its size, in this
     /// folder.
     Clipboard(Arc<procraft_core::ThumbnailImage>, Option<String>),
@@ -229,10 +249,19 @@ const SHARE_ROWS: [ShareRow; 11] = [
 ];
 const FORMATS_WIDTH: f32 = 260.0;
 
+/// How long between one look at a plugin's folder and the next while the gallery shows.
+const EVERY_LOOK: Duration = Duration::from_secs(20);
+
 pub struct Gallery {
     pub store: Arc<ArtworkStore>,
     /// What a plugin brings in from its folder as the gallery opens, brought on a thread of its own.
     bringing: Option<std::thread::JoinHandle<procraft_core::FolderBroughtIn>>,
+    active_action: Option<String>,
+    notices: VecDeque<String>,
+    notice_since: Option<Instant>,
+    /// When to look at the folder again (every so often while the gallery shows), so what another
+    /// device or a hand put there comes in without the gallery being opened again.
+    next_look: Option<Instant>,
     entries: Vec<GalleryEntry>,
     /// The stack open: its folder and name.
     stack: Option<(String, String)>,
@@ -270,6 +299,11 @@ pub struct Gallery {
     presets_held: Vec<CanvasPreset>,
     /// The kinds of artwork the plugins on make: the New canvas list's last rows.
     pub kinds: Vec<procraft_core::PluginKind>,
+    /// Actions offered by plugins while the gallery is visible.
+    pub plugin_actions: Vec<procraft_core::PluginAction>,
+    pub push_pending: bool,
+    plugin_actions_inline: bool,
+    plugin_push_inline: bool,
     /// The screen's size, pixels: Screen Size's canvas.
     pub screen_px: (u32, u32),
     /// Select: on, the artworks and stacks picked (by folder), More's list open, the picked
@@ -435,9 +469,17 @@ impl Gallery {
     /// The gallery of the artworks kept in `store`.
     pub(crate) fn with_store(store: Arc<ArtworkStore>) -> Gallery {
         let presets = presets_from_json(crate::kept_files::read(PRESETS));
+        let mut deletes = crate::trash::Deletes::new(Box::new(|path| {
+            if cfg!(test) { Err(crate::trash::Refused::Kept) } else { crate::trash::to_trash(path) }
+        }));
+        deletes.watch_store(Arc::clone(&store));
         let mut gallery = Gallery {
             store,
             bringing: None,
+            active_action: None,
+            notices: VecDeque::new(),
+            notice_since: None,
+            next_look: None,
             entries: Vec::new(),
             stack: None,
             thumbs: HashMap::new(),
@@ -446,9 +488,7 @@ impl Gallery {
             duplicating: Vec::new(),
             // (no test goes near the system's own trash: each says what it answers)
             locks: crate::held_artwork::locks(),
-            deletes: crate::trash::Deletes::new(Box::new(|path| {
-                if cfg!(test) { Err(crate::trash::Refused::Kept) } else { crate::trash::to_trash(path) }
-            })),
+            deletes,
             refused: Vec::new(),
             refused_alert: crate::alert::Alert::default(),
             asked_for_good: Vec::new(),
@@ -461,6 +501,10 @@ impl Gallery {
             presets_held: presets.clone(),
             presets,
             kinds: Vec::new(),
+            plugin_actions: Vec::new(),
+            push_pending: false,
+            plugin_actions_inline: false,
+            plugin_push_inline: false,
             screen_px: (1920, 1080),
             selecting: false,
             picked: Vec::new(),
@@ -519,9 +563,45 @@ impl Gallery {
         let started =
             std::thread::Builder::new().name("bringing in".into()).spawn(move || plugins.gallery_opened(store));
         match started {
-            Ok(thread) => self.bringing = Some(thread),
+            Ok(thread) => {
+                self.bringing = Some(thread);
+                self.next_look = Some(Instant::now() + EVERY_LOOK);
+            }
             Err(e) => log::error!("bringing artworks in from a folder: {e}"),
         }
+    }
+
+    pub fn run_plugin_action(&mut self, plugins: &Arc<procraft_core::Plugins>, key: String) {
+        if self.bringing.is_some() {
+            return;
+        }
+        let plugins = Arc::clone(plugins);
+        let active = key.clone();
+        match std::thread::Builder::new().name("gallery plugin action".into()).spawn(move || {
+            plugins.gallery_action_brought(&key).unwrap_or_else(|| procraft_core::FolderBroughtIn {
+                notice: Some(tr("The plugin action couldn't be run.").to_owned()),
+                ..Default::default()
+            })
+        }) {
+            Ok(thread) => {
+                self.bringing = Some(thread);
+                self.active_action = Some(active);
+            }
+            Err(e) => {
+                log::error!("starting a gallery plugin action: {e}");
+                self.notice(tr("The plugin action couldn't be run.").to_owned());
+            }
+        }
+    }
+
+    /// The gallery shows, and the folder hasn't been looked at for a while: looked at again, so
+    /// what another device (or a hand) put there comes in without the gallery being opened again.
+    /// Never two at once.
+    pub fn look_again(&mut self, plugins: &Arc<procraft_core::Plugins>) {
+        if self.bringing.is_some() || self.next_look.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.bring_in(plugins);
     }
 
     /// Whether artworks are being brought in from a plugin's folder (the gallery looks again soon).
@@ -535,12 +615,78 @@ impl Gallery {
         if !self.bringing.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
             return None;
         }
-        let brought = self.bringing.take()?.join().ok()?;
+        let thread = self.bringing.take()?;
+        if self.active_action.take().is_some() {
+            self.next_look = Some(Instant::now() + EVERY_LOOK);
+        }
+        let brought = match thread.join() {
+            Ok(brought) => brought,
+            Err(_) => {
+                log::error!("gallery plugin action panicked");
+                return Some(tr("The plugin action couldn't be run.").to_owned());
+            }
+        };
         if brought.added + brought.updated + brought.copies > 0 {
             self.thumbs.clear();
             self.refresh();
         }
         brought.notice
+    }
+
+    pub fn notice(&mut self, message: String) {
+        self.notices.push_back(message);
+    }
+
+    fn show_notice(&mut self, ctx: &egui::Context, screen: Rect) {
+        let Some(message) = self.notices.front() else { return };
+        let since = *self.notice_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= NOTICE_TIME {
+            self.notices.pop_front();
+            self.notice_since = None;
+            if !self.notices.is_empty() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        ctx.request_repaint_after(NOTICE_TIME.saturating_sub(since.elapsed()));
+        let (title, body) = match message.split_once(": ") {
+            Some((title @ ("Push" | "Pull" | "Sync"), body)) => (tr(title), body.replace("; ", "\n")),
+            _ => (tr("ProCraft"), message.clone()),
+        };
+        let width = 400.0_f32.min((screen.width() - 24.0).max(0.0));
+        let top = screen.top() + HEADER + 14.0;
+        let max_height = (screen.bottom() - top - 12.0).max(0.0);
+        let mut closed = false;
+        egui::Area::new(Id::unique("gallery notice"))
+            .fixed_pos(pos2(screen.right() - width - 12.0, top))
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                let words = crate::look::wrapped(ui.painter(), &body, 15.0, Weight::Regular, argb(TITLE), (width - 40.0).max(1.0));
+                let height = (words.size().y + 61.0).min(max_height);
+                let panel = Rect::from_min_size(ui.min_rect().min, vec2(width, height));
+                ui.allocate_rect(panel, Sense::click_and_drag());
+                ui.painter().rect_filled(panel, 12.0, argb(POPOVER));
+                ui.painter().rect_stroke(panel, 12.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+                ui.painter().rect_filled(Rect::from_min_size(panel.min + vec2(0.0, 14.0), vec2(3.0, 20.0)), 1.5, argb(DONE_FILL));
+                text(ui.painter(), panel.min + vec2(20.0, 13.0), Align2::LEFT_TOP, title, 16.0, Weight::SemiBold, argb(TITLE));
+                let close = Rect::from_min_size(pos2(panel.right() - 38.0, panel.top() + 6.0), vec2(32.0, 32.0));
+                text(ui.painter(), close.center(), Align2::CENTER_CENTER, "×", 22.0, Weight::Regular, argb(TEXT));
+                closed = ui.interact(close, ui.scope_id().with("close"), Sense::click()).clicked();
+                let body_rect = Rect::from_min_max(panel.min + vec2(20.0, 43.0), pos2(panel.right() - 12.0, panel.bottom() - 12.0));
+                if body_rect.is_positive() {
+                    ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
+                        egui::ScrollArea::vertical().max_height(body_rect.height()).show(ui, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(words.size(), Sense::hover());
+                            crate::look::draw_layout(ui.painter(), rect.min, words, argb(TITLE));
+                        });
+                    });
+                }
+            });
+        if closed {
+            self.notices.pop_front();
+            self.notice_since = None;
+            ctx.request_repaint();
+        }
     }
 
     /// Reads what is in the gallery (or the stack open) again.
@@ -773,6 +919,7 @@ impl Gallery {
         if let Some(artwork) = self.dragged_out.take() {
             asked = Some(Asked::DragOut(artwork));
         }
+        self.show_notice(ctx, screen);
         asked
     }
 
@@ -865,7 +1012,7 @@ impl Gallery {
         let own = crate::look::layout_no_wrap(ui.painter(), title, Weight::Bold.font(36.0), Color32::WHITE).size();
         // in a stack the name follows the way back; selecting, it stands alone
         let title_x = if self.stack.is_some() && !self.selecting { 60.0 } else { 32.0 };
-        let fit = gallery_header_fit(
+        let mut fit = gallery_header_fit(
             screen.width(),
             title_x,
             own.x,
@@ -873,6 +1020,50 @@ impl Gallery {
             screen.width() > screen.height(),
             self.stack.is_some(),
         );
+        self.plugin_actions_inline = false;
+        self.plugin_push_inline = false;
+        if !self.selecting && !self.plugin_actions.is_empty() {
+            let extra: f32 = self.plugin_actions.iter().map(|action| gallery_action_width(ui, action)).sum();
+            let inline = gallery_header_fit(
+                screen.width() - extra,
+                title_x,
+                own.x,
+                false,
+                screen.width() > screen.height(),
+                self.stack.is_some(),
+            );
+            if screen.width() - extra >= 440.0 && inline.title_scale >= 0.7 {
+                fit = inline;
+                fit.capsule_width += extra;
+                self.plugin_actions_inline = true;
+            } else if let Some(push) = self.plugin_actions.iter().find(|action| action.key == PUSH_GALLERY) {
+                let width = gallery_action_width(ui, push);
+                let inline = gallery_header_fit(
+                    screen.width() - width,
+                    title_x,
+                    own.x,
+                    false,
+                    screen.width() > screen.height(),
+                    self.stack.is_some(),
+                );
+                if inline.title_room >= own.x * 0.3 {
+                    fit = inline;
+                    fit.capsule_width += width;
+                    self.plugin_push_inline = true;
+                }
+            }
+            if !self.plugin_actions_inline && !fit.buttons.iter().any(|button| button.action == GalleryAction::More) {
+                fit.buttons.push(procraft_core::GalleryButton {
+                    action: GalleryAction::More,
+                    label: tr("More").to_owned(),
+                    width: 61.0,
+                });
+                fit.capsule_width += 61.0;
+                fit.capsule_left -= 61.0;
+                fit.title_room = (fit.capsule_left - 12.0 - title_x).max(0.0);
+                fit.title_scale = if own.x > 0.0 { (fit.title_room / own.x).clamp(0.3, 1.0) } else { 1.0 };
+            }
+        }
         self.header_fit = Some(fit.clone());
         fit
     }
@@ -941,13 +1132,19 @@ impl Gallery {
     /// (two or more; none in a stack) and Duplicate, and in a narrow window Share and Delete too;
     /// else Import and Photo, and in a narrow window Select too. What a tap on one asked for.
     fn more(&mut self, ctx: &egui::Context, look: &mut Look, screen: Rect) -> Option<Asked> {
-        let rows: Vec<(GalleryAction, &str)> = match &self.header_fit {
-            Some(fit) if !fit.more.is_empty() => fit.more.iter().map(|&a| (a, action_label(a))).collect(),
-            _ => {
-                self.more_open = false;
-                return None;
-            }
-        };
+        let mut rows: Vec<(Option<GalleryAction>, String, Option<String>)> = self
+            .header_fit
+            .as_ref()
+            .map(|fit| fit.more.iter().map(|&a| (Some(a), action_label(a).to_owned(), None)).collect())
+            .unwrap_or_default();
+        if !self.selecting && !self.plugin_actions_inline {
+            rows.extend(self.plugin_actions.iter().filter(|a| !self.plugin_push_inline || a.key != PUSH_GALLERY)
+                .map(|a| (None, a.label.clone(), Some(a.key.clone()))));
+        }
+        if rows.is_empty() {
+            self.more_open = false;
+            return None;
+        }
         let width = 250.0;
         let more_x = self.more_button.center().x;
         let left = crate::panel::within(more_x - width / 2.0, screen.left() + 4.0, screen.right() - 4.0 - width);
@@ -984,20 +1181,26 @@ impl Gallery {
                 vec2(width - 20.0, 44.0 * n + (n - 1.0)),
             );
             ui.painter().rect_filled(group, 18.0, argb(ACTIONS_GROUP));
-            for (i, &(action, label)) in rows.iter().enumerate() {
-                let select = select_action(action);
+            for (i, (action, label, key)) in rows.iter().enumerate() {
                 let row =
                     Rect::from_min_size(pos2(group.left(), group.top() + 45.0 * i as f32), vec2(group.width(), 44.0));
                 if i > 0 {
                     let line = Rect::from_min_size(pos2(row.left(), row.top() - 1.0), vec2(row.width(), 1.0));
                     ui.painter().rect_filled(line, 0, argb(ACTIONS_SEPARATOR));
                 }
-                let on = matches!(action, GalleryAction::Select | GalleryAction::Import | GalleryAction::Photo)
-                    || self.can(select);
+                let on = match action {
+                    Some(GalleryAction::Select | GalleryAction::Import | GalleryAction::Photo) => true,
+                    Some(action) => self.can(select_action(*action)),
+                    None => !self.bringing_in(),
+                };
                 let colour = if on { ink } else { argb(ACTIONS_DISABLED) };
+                let icon = key.as_deref().and_then(gallery_action_icon);
+                if let Some(icon) = icon {
+                    look.icon(ui, icon, pos2(row.left() + 26.0, row.center().y), 36.0, colour);
+                }
                 text(
                     ui.painter(),
-                    pos2(row.left() + 16.0, row.center().y),
+                    pos2(row.left() + if icon.is_some() { 44.0 } else { 16.0 }, row.center().y),
                     Align2::LEFT_CENTER,
                     label,
                     17.0,
@@ -1005,24 +1208,25 @@ impl Gallery {
                     colour,
                 );
                 if on && ui.interact(row, ui.scope_id().with(("more", i)), Sense::click()).clicked() {
-                    chosen = Some(action);
+                    chosen = Some((*action, key.clone()));
                 }
             }
         });
         if close {
             self.more_open = false;
         }
-        let action = chosen?;
+        let (action, key) = chosen?;
         self.more_open = false;
         match action {
-            GalleryAction::Select => {
+            None => key.map(Asked::PluginAction),
+            Some(GalleryAction::Select) => {
                 self.selecting = true;
                 self.new_open = false;
                 None
             }
-            GalleryAction::Import => Some(Asked::Import(self.folder())),
-            GalleryAction::Photo => Some(Asked::Photo(self.folder())),
-            other => {
+            Some(GalleryAction::Import) => Some(Asked::Import(self.folder())),
+            Some(GalleryAction::Photo) => Some(Asked::Photo(self.folder())),
+            Some(other) => {
                 self.act(select_action(other));
                 None
             }
@@ -1449,6 +1653,33 @@ impl Gallery {
                 };
             }
             x += b.width;
+        }
+        if self.plugin_actions_inline || self.plugin_push_inline {
+            for action in self.plugin_actions.iter().filter(|a| self.plugin_actions_inline || a.key == PUSH_GALLERY) {
+                let width = gallery_action_width(ui, action);
+                let button = Rect::from_min_size(pos2(x, capsule.top()), vec2(width, 45.0));
+                let push = action.key == PUSH_GALLERY;
+                let active = self.active_action.as_deref() == Some(action.key.as_str());
+                let ink = argb(TEXT);
+                if push && self.push_pending {
+                    ui.painter().circle_filled(pos2(button.right() - 6.0, button.top() + 9.0), 3.5, argb(DONE_FILL));
+                } else if active && !push {
+                    ui.painter().circle_filled(pos2(button.right() - 6.0, button.top() + 9.0), 2.5, argb(TEXT));
+                }
+                if let Some(icon) = gallery_action_icon(&action.key) {
+                    look.icon(ui, icon, pos2(button.left() + 22.0, button.center().y), 36.0, ink);
+                    text(ui.painter(), pos2(button.left() + 36.0, button.center().y), Align2::LEFT_CENTER,
+                        &action.label, 16.0, Weight::Regular, ink);
+                } else {
+                    Self::capsule_label(ui, look, button, &action.label, false, ink);
+                }
+                if !self.bringing_in()
+                    && ui.interact(button, ui.scope_id().with(&action.key), Sense::click()).clicked()
+                {
+                    asked = Some(Asked::PluginAction(action.key.clone()));
+                }
+                x += width;
+            }
         }
         let painter = ui.painter();
         let disc = Rect::from_center_size(plus.center(), vec2(42.0, 42.0));
@@ -2968,6 +3199,10 @@ mod tests {
         /// The gallery as the window shows it: deletes under way gone on with and what is asked or told
         /// over it too.
         fn whole(&mut self, events: Vec<Event>) {
+            let _ = self.whole_asked(events);
+        }
+
+        fn whole_asked(&mut self, events: Vec<Event>) -> Option<Asked> {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -2977,14 +3212,20 @@ mod tests {
             };
             let colours = crate::colours::Colours::default();
             let Shown { ctx, look, gallery, .. } = self;
+            let mut asked = None;
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                let _ = gallery.show(ui.ctx(), look, &colours);
+                asked = gallery.show(ui.ctx(), look, &colours);
             });
             output.textures_delta.clear();
+            asked
         }
 
         /// A frame of the whole page, its header too.
         fn page(&mut self, events: Vec<Event>) {
+            let _ = self.page_asked(events);
+        }
+
+        fn page_asked(&mut self, events: Vec<Event>) -> Option<Asked> {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -2993,10 +3234,12 @@ mod tests {
                 ..RawInput::default()
             };
             let Shown { ctx, look, gallery, .. } = self;
+            let mut asked = None;
             let mut output = ctx.clone().run_ui(raw, |ui| {
-                gallery.page(ui.ctx(), look, Order::Background, 1.0, false);
+                asked = gallery.page(ui.ctx(), look, Order::Background, 1.0, false);
             });
             output.textures_delta.clear();
+            asked
         }
 
         /// Pages shown for `secs` with the pointer at `at` (held down or not).
@@ -3460,6 +3703,149 @@ mod tests {
         let fit = shown.gallery.header_fit.clone().unwrap();
         assert_eq!(fit.buttons.len(), 3);
         assert!(fit.more.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gallery_plugin_actions_work_in_the_header_and_in_more() {
+        let (mut shown, _stack, root) = with_a_stack("plugin-actions");
+        shown.gallery.plugin_actions = [
+            ("io.github.artcraftandroid.storage-folder.pull_gallery", "Pull"),
+            ("io.github.artcraftandroid.storage-folder.push_gallery", "Push"),
+        ]
+            .into_iter()
+            .map(|(key, label)| procraft_core::PluginAction {
+                key: key.to_owned(),
+                label: label.to_owned(),
+                place: procraft_core::PluginPlace::Gallery,
+            })
+            .collect();
+        assert_eq!(gallery_action_icon(&shown.gallery.plugin_actions[0].key).unwrap().name, icons::TAB_IMPORT.name);
+        assert_eq!(gallery_action_icon(&shown.gallery.plugin_actions[1].key).unwrap().name, icons::TAB_SHARE.name);
+        assert!(gallery_action_icon("another.plugin.pull_gallery").is_none());
+        shown.size = vec2(1200.0, 900.0);
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        assert!(shown.gallery.plugin_actions_inline);
+        let fit = shown.gallery.header_fit.as_ref().unwrap();
+        let first = fit.capsule_left + fit.buttons.iter().map(|b| b.width).sum::<f32>();
+        let pull = pos2(first + 20.0, 32.0);
+        let push = pos2(fit.capsule_left + fit.capsule_width - 20.0, 32.0);
+        let _ = shown.whole_asked(vec![Event::PointerMoved(pull), Shown::button(pull, true)]);
+        assert!(matches!(
+            shown.whole_asked(vec![Shown::button(pull, false)]),
+            Some(Asked::PluginAction(key)) if key == "io.github.artcraftandroid.storage-folder.pull_gallery"
+        ));
+        let _ = shown.whole_asked(vec![Event::PointerMoved(push), Shown::button(push, true)]);
+        assert!(matches!(
+            shown.whole_asked(vec![Shown::button(push, false)]),
+            Some(Asked::PluginAction(key)) if key == PUSH_GALLERY
+        ));
+        assert!(!shown.gallery.selecting);
+
+        shown.size = vec2(400.0, 800.0);
+        shown.whole(Vec::new());
+        assert!(!shown.gallery.plugin_actions_inline);
+        assert!(shown.gallery.plugin_push_inline);
+        let fit = shown.gallery.header_fit.as_ref().unwrap();
+        let push = pos2(fit.capsule_left + fit.buttons.iter().map(|b| b.width).sum::<f32>() + 20.0, 32.0);
+        let _ = shown.whole_asked(vec![Event::PointerMoved(push), Shown::button(push, true)]);
+        assert!(matches!(
+            shown.whole_asked(vec![Shown::button(push, false)]),
+            Some(Asked::PluginAction(key)) if key == PUSH_GALLERY
+        ));
+        let more = shown.gallery.more_button.center();
+        let _ = shown.whole_asked(vec![Event::PointerMoved(more), Shown::button(more, true)]);
+        let _ = shown.whole_asked(vec![Shown::button(more, false)]);
+        assert!(shown.gallery.more_open);
+        shown.whole(Vec::new());
+        let row = pos2(more.x, 57.0 + panel::ARROW_HEIGHT + 14.0 + 29.0 + 12.0 + 45.0 * 3.0 + 22.0);
+        let _ = shown.whole_asked(vec![Event::PointerMoved(row), Shown::button(row, true)]);
+        assert!(matches!(
+            shown.whole_asked(vec![Shown::button(row, false)]),
+            Some(Asked::PluginAction(key)) if key == "io.github.artcraftandroid.storage-folder.pull_gallery"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_notifications_are_non_modal_dismissible_and_queued() {
+        let (mut shown, _stack, root) = with_a_stack("sync-notices");
+        shown.gallery.plugin_actions = vec![procraft_core::PluginAction {
+            key: PUSH_GALLERY.to_owned(),
+            label: "Push".to_owned(),
+            place: procraft_core::PluginPlace::Gallery,
+        }];
+        shown.gallery.notice("Push: 1 written; 0 failed.".into());
+        shown.gallery.notice("Pull: 1 added.".into());
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        let fit = shown.gallery.header_fit.as_ref().unwrap();
+        let push = pos2(fit.capsule_left + fit.capsule_width - 20.0, 32.0);
+        let _ = shown.whole_asked(vec![Event::PointerMoved(push), Shown::button(push, true)]);
+        assert!(matches!(
+            shown.whole_asked(vec![Shown::button(push, false)]),
+            Some(Asked::PluginAction(key)) if key == PUSH_GALLERY
+        ));
+        assert_eq!(shown.gallery.notices.len(), 2);
+        let close = pos2(shown.size.x - 34.0, HEADER + 14.0 + 22.0);
+        let _ = shown.whole_asked(vec![Event::PointerMoved(close), Shown::button(close, true)]);
+        let _ = shown.whole_asked(vec![Shown::button(close, false)]);
+        assert_eq!(shown.gallery.notices.front().map(String::as_str), Some("Pull: 1 added."));
+        shown.gallery.notice_since = Some(Instant::now() - NOTICE_TIME);
+        shown.whole(Vec::new());
+        assert!(shown.gallery.notices.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn push_shows_a_dot_only_when_work_is_pending() {
+        let (mut shown, _stack, root) = with_a_stack("push-dot");
+        shown.gallery.plugin_actions = vec![procraft_core::PluginAction {
+            key: PUSH_GALLERY.to_owned(),
+            label: "Push".to_owned(),
+            place: procraft_core::PluginPlace::Gallery,
+        }];
+        shown.whole(Vec::new());
+        let draw = |shown: &mut Shown| {
+            shown.time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, shown.size)),
+                time: Some(shown.time),
+                ..RawInput::default()
+            };
+            let Shown { ctx, look, gallery, .. } = shown;
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                gallery.show(ui.ctx(), look, &crate::colours::Colours::default());
+            });
+            output.textures_delta.clear();
+            let fit = gallery.header_fit.as_ref().unwrap();
+            let at = pos2(fit.capsule_left + fit.capsule_width - 6.0, 19.0);
+            output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Circle(circle) if circle.center.distance(at) < 0.1 && (circle.radius - 3.5).abs() < 0.1
+            ))
+        };
+        assert!(!draw(&mut shown));
+        shown.gallery.push_pending = true;
+        assert!(draw(&mut shown));
+        shown.gallery.push_pending = false;
+        assert!(!draw(&mut shown));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completing_a_manual_push_does_not_immediately_start_a_periodic_pull() {
+        let (mut shown, _stack, root) = with_a_stack("push-periodic");
+        shown.gallery.next_look = Some(Instant::now() - Duration::from_secs(1));
+        shown.gallery.active_action = Some(PUSH_GALLERY.to_owned());
+        shown.gallery.bringing = Some(std::thread::spawn(procraft_core::FolderBroughtIn::default));
+        while !shown.gallery.bringing.as_ref().unwrap().is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(shown.gallery.brought().is_none());
+        assert!(shown.gallery.active_action.is_none());
+        assert!(shown.gallery.next_look.unwrap() > Instant::now());
         let _ = std::fs::remove_dir_all(&root);
     }
 

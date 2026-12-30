@@ -1554,7 +1554,7 @@ All the rest is the app's, the same on every platform:
   (another device's artwork renamed, the rename carried across by a sync app) is followed rather than
   brought in again.
 
-Nothing in a folder is ever taken away by the app. What it wrote there and read from there is noted
+These version 1 hooks never remove a file from a folder. What they wrote there and read from there is noted
 with the plugin (beside the folder picked, and forgotten with it). A folder that can't be reached, as
 when it is gone or the app's permission to it was taken back, is told once, on the canvas or as the
 gallery opens, until it can be again; meanwhile the app goes on as usual. With no plugin on these
@@ -1565,6 +1565,43 @@ Storage folder, which the app comes with, named its folder on each hook while th
 it moved to version 2, where it does the same work itself: `document.save`, `export.done` and
 `gallery.open` tell it, and `gallery.list`, `document.export`, `gallery.import` and its folder's
 `files.*` do it. The notes the app kept of its folder are the ones it reads (`files.note`).
+On desktop, its Pull and Push actions are also available in the gallery. Push shows a dot when
+local changes or failed operations still need syncing, and stays visible on narrower windows when
+there is room; other actions can be under More. The plugin card's Recent sync activity shows up to
+ten recent save, stack and deletion events. This device-local display history starts empty when the
+plugin starts and clears after a successful full Push; it is not the record used to decide what
+needs syncing.
+With artwork keeping enabled and a folder selected, a new artwork is pushed after its first save,
+subsequent autosaves are pushed while it remains open, and gallery duplications, moves, stack
+creation and renames schedule the affected artworks or stack rather than pushing the whole gallery.
+The **Delete artwork copies from folder** switch, on by default, controls whether deleting an artwork
+also removes its recorded package. The switch is per device: another device with it on can still
+remove a verified deleted package. When off, automatic sync and Push leave packages in the folder.
+Their records remain, so re-enabling it and pressing Push retries those deletions. When on, a package
+is removed only if its size and content still match, even if its timestamp changed; a changed or
+unrecognized file is kept. Content verification and removal are separate operations; the provider
+rechecks size and timestamp at removal, but cannot make the content check atomic. The synced package
+is removed rather than sent to the desktop Trash.
+Deleting a stack removes its recorded packages when the switch is on, but leaves its folder and any
+other files. Artwork and stack deletions are recorded independently of this switch and brought into
+other devices' galleries. An artwork edited or open on another device is kept instead of being
+deleted; a renamed or nonempty stack is kept too.
+Remote gallery deletions are permanent and do not go to desktop Trash. Deletion records are separate
+`ProCraft-deletion-*.json` and `ProCraft-stack-deletion-*.json` files in the shared folder, retained
+indefinitely; the folder-sync service transports them but does not interpret them. They prevent
+recorded older versions from being brought back, even when files arrive out of order. Every device
+must run a version of ProCraft that understands these records; older versions cannot honor them.
+Do not remove
+these records while an old device or an old copy might still return. This does not register devices
+or automatically compact the records.
+An automatic push failure shows a notice. With bring-in enabled it also looks at startup and, on
+desktop, approximately every 20 seconds while the gallery is showing. A manual Pull holds replacements and
+deletions for confirmation; an automatic look will not bypass a pending confirmation, and a changed candidate
+must be confirmed again. Manual Push and Pull show a result, including failures, busy artworks and
+changes awaiting confirmation. Empty stack folders are kept, but aren't brought in as empty stacks
+on another device. A renamed and rewritten artwork can be imported as a new artwork on another
+device rather than matched to its existing copy. Removing a package outside ProCraft is not treated
+as a gallery deletion.
 
 ### Limits
 

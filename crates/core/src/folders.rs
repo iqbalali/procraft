@@ -21,7 +21,7 @@
 //!   deleted before it changed there, comes in as a new artwork. A file renamed there as it was
 //!   (another device's artwork renamed) is followed, not brought in again.
 //!
-//! Nothing there is ever taken away: the access has no way to. What was written and read is noted
+//! Version 2 plugins may remove a file whose recorded stamp still matches. What was written and read is noted
 //! with the plugin ([`Records`]), read leniently and written whole. A folder that can't be reached
 //! (gone, or the app's permission lost) is told once, until it can be again, and the app goes on as
 //! usual.
@@ -55,12 +55,13 @@ const VIDEO_NAMED: &str = "time-lapse";
 const MOST_TRIES: u32 = 30;
 
 /// A file in a folder, as the app's access lists it: its name, size in bytes, and when it was last
-/// changed (milliseconds since 1970).
+/// changed (milliseconds since 1970); one of the folder's own folders told with `folder`.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FolderEntry {
     pub name: String,
     pub size: u64,
     pub modified_ms: i64,
+    pub folder: bool,
 }
 
 /// Why the app's access to a folder couldn't do something.
@@ -82,10 +83,11 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for FolderError {
 
 /// The app's way into the folders picked for plugins' `folder` controls, each at a `location` the
 /// app's folder picker gave (a document tree's address, a path, a bookmark): only what the system's
-/// folders need, and nothing that takes a file away.
+/// folders need, including guarded file removal.
 #[uniffi::export(with_foreign)]
 pub trait FolderAccess: Send + Sync {
-    /// The files directly in the folder, its folders and hidden files left out.
+    /// The files directly in the folder, its folders among them (told by `folder`), hidden files
+    /// left out.
     fn list(&self, location: String) -> Result<Vec<FolderEntry>, FolderError>;
     /// The local file `from` written into the folder as `name`, whole: written beside it first and
     /// put in its place only once all of it is there, so a write cut short leaves what was there
@@ -96,6 +98,18 @@ pub trait FolderAccess: Send + Sync {
     /// The folder's file `from` named `to`, never over a file there: the file as it is now. A
     /// folder whose files can't be renamed fails, the file left as it was.
     fn rename(&self, location: String, from: String, to: String) -> Result<FolderEntry, FolderError>;
+    /// Remove a file only if its size and modification time still match.
+    fn remove(&self, location: String, name: String, size: u64, modified_ms: i64) -> Result<(), FolderError>;
+}
+
+/// Folders reached by paths within them (a name, or names with `/` between them, each a plain
+/// name): what the desktop's way into a folder does, and what a platform's can grow into. Set
+/// beside the app's [`FolderAccess`] with [`Folders::use_path_access`]; without it, a plugin's
+/// paths into its folders are one file's name, as they always were.
+pub trait PathFolderAccess: Send + Sync {
+    /// The files directly in the folder's own folder `path`, its folders among them (told by
+    /// `folder`), hidden files left out.
+    fn list_at(&self, location: String, path: String) -> Result<Vec<FolderEntry>, FolderError>;
 }
 
 /// What bringing a folder's packages into the gallery came to (see [`Plugins::gallery_opened`]).
@@ -478,6 +492,9 @@ pub(crate) struct Folders {
     plugins: Weak<Plugins>,
     hooks: Arc<Hooks>,
     access: Mutex<Option<Arc<dyn FolderAccess>>>,
+    /// The app's way into folders reached by paths within them, if it gave one (the desktop's
+    /// does; a platform's may not yet).
+    paths: Mutex<Option<Arc<dyn PathFolderAccess>>>,
     /// The app's own folder where packages are made before they go into a folder, and those read
     /// out are kept until they are in.
     work: Mutex<Option<PathBuf>>,
@@ -511,6 +528,7 @@ impl Folders {
             plugins,
             hooks,
             access: Mutex::new(None),
+            paths: Mutex::new(None),
             work: Mutex::new(None),
             maker: Mutex::new(Arc::new(SharePackages)),
             timing: Mutex::new(Timing::default()),
@@ -565,6 +583,15 @@ impl Folders {
     pub(crate) fn use_access(&self, access: Arc<dyn FolderAccess>, work: PathBuf) {
         *locked(&self.access) = Some(access);
         *locked(&self.work) = Some(work);
+    }
+
+    /// The app's way into folders reached by paths within them, if it gave one.
+    pub(crate) fn use_path_access(&self, paths: Arc<dyn PathFolderAccess>) {
+        *locked(&self.paths) = Some(paths);
+    }
+
+    pub(crate) fn path_access(&self) -> Option<Arc<dyn PathFolderAccess>> {
+        locked(&self.paths).clone()
     }
 
     #[cfg(test)]
@@ -1309,8 +1336,11 @@ pub(crate) fn import_package(source: &Path, dir: &Path, naming: Naming<'_>) -> R
 }
 
 /// The app's way into folders as the shared host reaches it, for version 2 plugins' `files.*` with a
-/// `folder`.
-pub(crate) struct HostAccess(pub(crate) Arc<dyn FolderAccess>);
+/// `folder`: the app's own, and its way into paths within them, if it gave one.
+pub(crate) struct HostAccess {
+    pub(crate) plain: Arc<dyn FolderAccess>,
+    pub(crate) paths: Option<Arc<dyn PathFolderAccess>>,
+}
 
 fn host_error(e: FolderError) -> craft_plugin_host::folders::FolderError {
     match e {
@@ -1320,7 +1350,7 @@ fn host_error(e: FolderError) -> craft_plugin_host::folders::FolderError {
 }
 
 fn host_entry(e: FolderEntry) -> craft_plugin_host::folders::FolderEntry {
-    craft_plugin_host::folders::FolderEntry { name: e.name, size: e.size, modified_ms: e.modified_ms }
+    craft_plugin_host::folders::FolderEntry { name: e.name, size: e.size, modified_ms: e.modified_ms, folder: e.folder }
 }
 
 impl craft_plugin_host::folders::FolderAccess for HostAccess {
@@ -1328,7 +1358,21 @@ impl craft_plugin_host::folders::FolderAccess for HostAccess {
         &self,
         location: &str,
     ) -> Result<Vec<craft_plugin_host::folders::FolderEntry>, craft_plugin_host::folders::FolderError> {
-        self.0.list(location.to_owned()).map(|l| l.into_iter().map(host_entry).collect()).map_err(host_error)
+        self.plain.list(location.to_owned()).map(|l| l.into_iter().map(host_entry).collect()).map_err(host_error)
+    }
+
+    fn list_at(
+        &self,
+        location: &str,
+        path: &str,
+    ) -> Result<Vec<craft_plugin_host::folders::FolderEntry>, craft_plugin_host::folders::FolderError> {
+        let Some(paths) = &self.paths else {
+            return Err(craft_plugin_host::folders::FolderError::Failed("folders can't be listed inside yet".into()));
+        };
+        paths
+            .list_at(location.to_owned(), path.to_owned())
+            .map(|l| l.into_iter().map(host_entry).collect())
+            .map_err(host_error)
     }
 
     fn write_whole(
@@ -1338,12 +1382,12 @@ impl craft_plugin_host::folders::FolderAccess for HostAccess {
         from: &Path,
     ) -> Result<craft_plugin_host::folders::FolderEntry, craft_plugin_host::folders::FolderError> {
         let from = from.to_string_lossy().into_owned();
-        self.0.write_whole(location.to_owned(), name.to_owned(), from).map(host_entry).map_err(host_error)
+        self.plain.write_whole(location.to_owned(), name.to_owned(), from).map(host_entry).map_err(host_error)
     }
 
     fn read_whole(&self, location: &str, name: &str, to: &Path) -> Result<(), craft_plugin_host::folders::FolderError> {
         let to = to.to_string_lossy().into_owned();
-        self.0.read_whole(location.to_owned(), name.to_owned(), to).map_err(host_error)
+        self.plain.read_whole(location.to_owned(), name.to_owned(), to).map_err(host_error)
     }
 
     fn rename(
@@ -1352,7 +1396,13 @@ impl craft_plugin_host::folders::FolderAccess for HostAccess {
         from: &str,
         to: &str,
     ) -> Result<craft_plugin_host::folders::FolderEntry, craft_plugin_host::folders::FolderError> {
-        self.0.rename(location.to_owned(), from.to_owned(), to.to_owned()).map(host_entry).map_err(host_error)
+        self.plain.rename(location.to_owned(), from.to_owned(), to.to_owned()).map(host_entry).map_err(host_error)
+    }
+
+    fn remove(
+        &self, location: &str, name: &str, size: u64, modified_ms: i64,
+    ) -> Result<(), craft_plugin_host::folders::FolderError> {
+        self.plain.remove(location.to_owned(), name.to_owned(), size, modified_ms).map_err(host_error)
     }
 }
 
@@ -1367,12 +1417,19 @@ impl PlainFolderAccess {
             name: path.file_name()?.to_string_lossy().into_owned(),
             size: meta.len(),
             modified_ms: i64::try_from(modified.as_millis()).unwrap_or(i64::MAX),
+            folder: path.is_dir(),
         })
     }
 
     /// Whether `name` is one file's name in a folder: nothing that reaches out of it.
     fn plain(name: &str) -> bool {
         !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+    }
+
+    /// Whether `path` is names with `/` between them, each one file's name: a file in a folder of
+    /// the folder's.
+    fn paths(path: &str) -> bool {
+        !path.is_empty() && path.split('/').all(Self::plain)
     }
 
     /// `from` copied to `to` whole: beside it first, then moved into its place.
@@ -1396,6 +1453,22 @@ impl PlainFolderAccess {
     }
 }
 
+impl PathFolderAccess for PlainFolderAccess {
+    fn list_at(&self, location: String, path: String) -> Result<Vec<FolderEntry>, FolderError> {
+        if !Self::paths(&path) {
+            return Err(FolderError::Failed { reason: format!("{path} isn't names in the folder") });
+        }
+        let folder = Self::folder(&location)?.join(&path);
+        let entries = std::fs::read_dir(&folder).map_err(|e| FolderError::Unreachable { reason: e.to_string() })?;
+        Ok(entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            .filter_map(|p| Self::entry(&p))
+            .collect())
+    }
+}
+
 impl FolderAccess for PlainFolderAccess {
     fn list(&self, location: String) -> Result<Vec<FolderEntry>, FolderError> {
         let folder = Self::folder(&location)?;
@@ -1403,25 +1476,29 @@ impl FolderAccess for PlainFolderAccess {
         Ok(entries
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.is_file() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
             .filter_map(|p| Self::entry(&p))
             .collect())
     }
 
     fn write_whole(&self, location: String, name: String, from: String) -> Result<FolderEntry, FolderError> {
         let folder = Self::folder(&location)?;
-        if !Self::plain(&name) {
-            return Err(FolderError::Failed { reason: format!("{name} isn't a file's name") });
+        if !Self::paths(&name) {
+            return Err(FolderError::Failed { reason: format!("{name} isn't a file's name in the folder") });
         }
         let to = folder.join(&name);
+        // (a path within the folder: its folders made)
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| FolderError::Failed { reason: e.to_string() })?;
+        }
         Self::copy_whole(Path::new(&from), &to)?;
         Self::entry(&to).ok_or_else(|| FolderError::Failed { reason: format!("{name} wasn't written") })
     }
 
     fn read_whole(&self, location: String, name: String, to: String) -> Result<(), FolderError> {
         let folder = Self::folder(&location)?;
-        if !Self::plain(&name) {
-            return Err(FolderError::Failed { reason: format!("{name} isn't a file's name") });
+        if !Self::paths(&name) {
+            return Err(FolderError::Failed { reason: format!("{name} isn't a file's name in the folder") });
         }
         Self::copy_whole(&folder.join(name), Path::new(&to))
     }
@@ -1429,26 +1506,41 @@ impl FolderAccess for PlainFolderAccess {
     fn rename(&self, location: String, from: String, to: String) -> Result<FolderEntry, FolderError> {
         let folder = Self::folder(&location)?;
         for name in [&from, &to] {
-            if !Self::plain(name) {
-                return Err(FolderError::Failed { reason: format!("{name} isn't a file's name") });
+            if !Self::paths(name) {
+                return Err(FolderError::Failed { reason: format!("{name} isn't a file's name in the folder") });
             }
         }
         let old = folder.join(&from);
-        if !old.is_file() {
+        // a file or one of the folder's own folders (a stack's, renamed with its stack)
+        if !old.is_file() && !old.is_dir() {
             return Err(FolderError::Failed { reason: format!("{from} isn't there") });
         }
+        let new = folder.join(&to);
+        // (a path within the folder: its folders made)
+        if let Some(parent) = new.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| FolderError::Failed { reason: e.to_string() })?;
+        }
         // never over a file there (names alike but for case are one, as most folders take them)
-        let entries = std::fs::read_dir(&folder).map_err(|e| FolderError::Unreachable { reason: e.to_string() })?;
+        let at = new.parent().unwrap_or(&folder).to_path_buf();
+        let leaf = new.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let entries = std::fs::read_dir(&at).map_err(|e| FolderError::Unreachable { reason: e.to_string() })?;
         let taken = entries.filter_map(Result::ok).any(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name != from && name.eq_ignore_ascii_case(&to)
+            e.path() != old && name.eq_ignore_ascii_case(&leaf)
         });
         if taken {
             return Err(FolderError::Failed { reason: format!("{to} is there already") });
         }
-        let new = folder.join(&to);
         std::fs::rename(&old, &new).map_err(|e| FolderError::Failed { reason: e.to_string() })?;
         Self::entry(&new).ok_or_else(|| FolderError::Failed { reason: format!("{to} wasn't found once renamed") })
+    }
+
+    fn remove(&self, location: String, name: String, size: u64, modified_ms: i64) -> Result<(), FolderError> {
+        use craft_plugin_host::folders::FolderAccess as _;
+        craft_plugin_host::folders::PlainFolderAccess.remove(&location, &name, size, modified_ms).map_err(|e| match e {
+            craft_plugin_host::folders::FolderError::Unreachable(reason) => FolderError::Unreachable { reason },
+            craft_plugin_host::folders::FolderError::Failed(reason) => FolderError::Failed { reason },
+        })
     }
 }
 

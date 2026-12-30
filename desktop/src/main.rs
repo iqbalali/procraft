@@ -1384,7 +1384,14 @@ impl App {
         let raw = screen.take_input();
         // what a plugin brought in from its folder, once it is in
         if let Some(said) = self.gallery.brought() {
-            files::say(&said);
+            self.gallery.notice(said);
+        }
+        if let Some(said) = self.ui.plugins_shared().take_plugin_notice() {
+            self.gallery.notice(said);
+        }
+        // the gallery showing: the folder looked at again every so often
+        if self.artwork.is_none() {
+            self.gallery.look_again(&self.ui.plugins_shared());
         }
         let mut asked = None;
         let mut opened_anyway = None;
@@ -1412,6 +1419,8 @@ impl App {
             }
             // the New canvas list offers the kinds of artwork the plugins on make
             gallery.kinds = interface.plugins().kinds();
+            gallery.plugin_actions = interface.plugins().actions_in(procraft_core::PluginPlace::Gallery);
+            gallery.push_pending = interface.plugins().action_badged("io.github.artcraftandroid.storage-folder.push_gallery");
             asked = gallery.show(ui.ctx(), &mut interface.look, &interface.colours);
             // layers held out of an artwork: held a moment over another, it opens; let go here,
             // they go nowhere
@@ -1527,6 +1536,9 @@ impl App {
                     None => files::say(tr("The plugin couldn't make this artwork.")),
                 }
             }
+            Some(gallery::Asked::PluginAction(key)) => {
+                self.gallery.run_plugin_action(&self.ui.plugins_shared(), key);
+            }
             Some(gallery::Asked::Share(list, format)) => {
                 files::share_artworks(&list, format, 100, &mut self.ui.export_card);
             }
@@ -1638,16 +1650,15 @@ impl App {
             log::warn!("an artwork of a plugin's that isn't on opened as what it last drew");
         }
         self.ui.artwork_dir = Some(dir.clone());
-        // a new artwork is in the gallery from the start (an opened one is there already)
-        files::keep_new_artwork(&session, &dir);
-        // kept saved as it changes, as the tablet's
-        Arc::clone(&session).start_autosave(dir.clone());
         // (one just made is no other run's; one read is held already)
         self.held.take(&dir, &held_artwork::locks());
-        self.artwork = Some(dir);
+        self.artwork = Some(dir.clone());
         self.ui.path = None;
         self.ui.saved_edits = session.edits();
-        self.show(session);
+        // Attach plugins before any save so the first save is delivered to them.
+        self.show(Arc::clone(&session));
+        Arc::clone(&session).start_autosave(dir.clone());
+        files::keep_new_artwork(&session, &dir);
     }
 
     /// Tap Assistance: for its first moments a lone finger's touch stays where it landed (its

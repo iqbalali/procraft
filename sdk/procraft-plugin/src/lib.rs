@@ -643,6 +643,13 @@ pub mod gallery {
         Ok(found.into_iter().next())
     }
 
+    /// Whether a document's folder is still present, including an unreadable document.
+    pub fn contains(document: &str) -> Result<bool> {
+        let reply = call("gallery.contains", &json!({ "document": document }))?;
+        reply.get("present").and_then(Value::as_bool)
+            .ok_or_else(|| Error::local("bad_reply", "the gallery didn't report whether the document is present"))
+    }
+
     /// Where a document brought in goes.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Placing<'a> {
@@ -669,10 +676,35 @@ pub mod gallery {
     }
 
     /// Document `document` put at `at` in its place in the gallery's order (counting from 0, as
-    /// [`list`] shows them, and kept within it), or in `stack`'s when that is given: the app's own
-    /// drag does the same, and what it keeps of the order is kept the same way.
+    /// [`list`] shows them, and kept within it), or in `stack`'s when that is given (`` (empty):
+    /// out of its stack, to the gallery): the app's own drag does the same, and what it keeps of
+    /// the order is kept the same way.
     pub fn move_page(document: &str, stack: Option<&str>, at: i64) -> Result<()> {
         call_as("gallery.move", &json!({ "document": document, "stack": stack, "at": at }))
+    }
+
+    /// A stack in the gallery.
+    #[derive(Clone, Debug, Default, serde::Deserialize)]
+    pub struct Stack {
+        /// The app's id for it, the same while it is there: what [`move_page`]'s `stack` takes.
+        pub stack: String,
+        pub name: String,
+    }
+
+    /// Every stack, in the gallery's order.
+    pub fn stacks() -> Result<Vec<Stack>> {
+        call_as("gallery.stacks", &Value::Null)
+    }
+
+    /// A new stack holding the documents `documents` (at least one), named `name` (the app's word
+    /// for one if none), at `at` in the gallery's order (or where its first document was).
+    pub fn make_stack(documents: &[&str], name: Option<&str>, at: Option<i64>) -> Result<Stack> {
+        call_as("gallery.stack", &json!({ "documents": documents, "name": name, "at": at }))
+    }
+
+    /// The stack `stack` named `name`.
+    pub fn rename_stack(stack: &str, name: &str) -> Result<()> {
+        call("gallery.rename_stack", &json!({ "stack": stack, "name": name })).map(|_| ())
     }
 }
 
@@ -932,6 +964,8 @@ pub mod ui {
         Frame,
         /// A choice for a pen's buttons, in Prefs › Pen buttons.
         Pen,
+        /// In the gallery, beside the app's own rows.
+        Gallery,
     }
 
     impl Place {
@@ -944,6 +978,7 @@ pub mod ui {
                 Place::Adjustments => "adjustments",
                 Place::Frame => "frame",
                 Place::Pen => "pen",
+                Place::Gallery => "gallery",
             }
         }
     }
@@ -1347,8 +1382,13 @@ pub mod events {
     /// plugin's own folder, for it to take and delete.
     pub const EXPORT_DONE: &str = "export.done";
     pub const GALLERY_OPEN: &str = "gallery.open";
+    pub const GALLERY_STACK_CHANGE: &str = "gallery.stack_change";
+    pub const GALLERY_DELETE: &str = "gallery.delete";
+    pub const GALLERY_SHOWN: &str = "gallery.shown";
     /// `document`: the document open was left, saved.
     pub const DOCUMENT_CLOSE: &str = "document.close";
+    /// The app started, everything of it ready: told a plugin that asks for it as it subscribes.
+    pub const APP_START: &str = "app.start";
 
     pub fn subscribe(events: &[&str]) -> Result<()> {
         call("events.subscribe", &json!({ "events": events })).map(|_| ())
@@ -1610,23 +1650,48 @@ pub mod files {
     }
 
     /// A file in a granted folder: its name, size, and when it last changed (milliseconds since
-    /// 1970).
+    /// 1970); one of the folder's own folders told with `folder`.
     #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
     pub struct FolderFile {
         pub name: String,
         pub size: u64,
         #[serde(default)]
         pub modified: i64,
+        #[serde(default)]
+        pub folder: bool,
     }
 
-    /// The files in granted folder `folder` (its folders and hidden files left out).
+    /// The files in granted folder `folder`, its folders among them (told by `folder`), hidden
+    /// files left out.
     pub fn folder_list(folder: &str) -> Result<Vec<FolderFile>> {
         call_as("files.list", &json!({ "folder": folder }))
+    }
+
+    /// The files in granted folder `folder`'s own folder `path` (a name, or names with `/` between
+    /// them), its folders among them (told by `folder`), hidden files left out.
+    pub fn folder_list_at(folder: &str, path: &str) -> Result<Vec<FolderFile>> {
+        call_as("files.list", &json!({ "folder": folder, "path": path }))
     }
 
     /// Granted folder `folder`'s file `from` named `to`, never over a file there.
     pub fn folder_rename(folder: &str, from: &str, to: &str) -> Result<FolderFile> {
         call_as("files.rename", &json!({ "folder": folder, "path": from, "to": to }))
+    }
+
+    /// Remove a granted file only if it still has the listed size and modification time.
+    pub fn folder_remove(folder: &str, path: &str, size: u64, modified: i64) -> Result<()> {
+        call("files.remove", &json!({ "folder": folder, "path": path, "size": size, "modified": modified })).map(|_| ())
+    }
+
+    /// Granted folder `folder`'s file `path` (a name, or names with `/` between them) read whole.
+    pub fn folder_read(folder: &str, path: &str) -> Result<Vec<u8>> {
+        data(&call("files.read", &json!({ "folder": folder, "path": path }))?)
+    }
+
+    /// Granted folder `folder`'s file `path` written whole (its folders made).
+    pub fn folder_write(folder: &str, path: &str, bytes: &[u8]) -> Result<()> {
+        call("files.write", &json!({ "folder": folder, "path": path, "data": crate::base64::encode(bytes) }))
+            .map(|_| ())
     }
 
     /// A file copied whole from `from` to `to`, never through the plugin's memory: what it is

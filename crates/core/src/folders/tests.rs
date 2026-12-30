@@ -139,6 +139,7 @@ pub(crate) struct Watched {
     pub(crate) renamed: Mutex<Vec<(String, String)>>,
     /// Renames fail, as a folder whose provider can't rename its files fails them.
     fail_renames: AtomicBool,
+    fail_removes: AtomicBool,
     /// Done as each file is read out: what happens in the app while a read takes its time.
     while_reading: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -156,6 +157,12 @@ impl Watched {
     }
 }
 
+/// What the plugin keeps of its own in the folder (its shared file, a stack folder's id): not one
+/// of the artworks' — not what the counts of writes and reads are of.
+fn bookkeeping(name: &str) -> bool {
+    name == "ProCraft.json" || name.ends_with("/Stack.json") || name == "Stack.json"
+}
+
 impl FolderAccess for Watched {
     fn list(&self, location: String) -> Result<Vec<FolderEntry>, FolderError> {
         self.lists.fetch_add(1, Ordering::Relaxed);
@@ -166,7 +173,9 @@ impl FolderAccess for Watched {
     }
 
     fn write_whole(&self, location: String, name: String, from: String) -> Result<FolderEntry, FolderError> {
-        self.writes.fetch_add(1, Ordering::Relaxed);
+        if !bookkeeping(&name) {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
         self.out_of_reach()?;
         if self.fail_writes.load(Ordering::Relaxed) {
             // cut short: half of it beside, as a write that met a full disk leaves it, then let go
@@ -180,7 +189,9 @@ impl FolderAccess for Watched {
     }
 
     fn read_whole(&self, location: String, name: String, to: String) -> Result<(), FolderError> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        if !bookkeeping(&name) {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.out_of_reach()?;
         if let Some(meanwhile) = self.while_reading.lock().unwrap().as_ref() {
             meanwhile();
@@ -196,6 +207,14 @@ impl FolderAccess for Watched {
         let entry = PlainFolderAccess.rename(location, from.clone(), to.clone())?;
         self.renamed.lock().unwrap().push((from, to));
         Ok(entry)
+    }
+
+    fn remove(&self, location: String, name: String, size: u64, modified_ms: i64) -> Result<(), FolderError> {
+        self.out_of_reach()?;
+        if self.fail_removes.load(Ordering::Relaxed) {
+            return Err(FolderError::Failed { reason: "this folder can't remove its files".to_owned() });
+        }
+        PlainFolderAccess.remove(location, name, size, modified_ms)
     }
 }
 
@@ -350,6 +369,7 @@ impl App {
             Arc::clone(&access) as Arc<dyn FolderAccess>,
             root.join("work").to_string_lossy().into_owned(),
         );
+        plugins.use_path_access(Arc::new(PlainFolderAccess) as Arc<dyn PathFolderAccess>);
         let cpu = Arc::new(CpuPackages::default());
         plugins.folders().use_maker(Arc::clone(&cpu) as Arc<dyn MakesPackages>, AT_ONCE);
         let store = ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
@@ -405,13 +425,39 @@ impl App {
         self.done();
     }
 
-    /// The folder's files, by name, with what each holds.
+    /// The folder's files, by name, with what each holds (the plugin's own note of what the devices
+    /// share, `ProCraft.json`, left out: not one of the artworks').
     fn folder_files(&self) -> BTreeMap<String, Vec<u8>> {
         std::fs::read_dir(&self.folder)
             .unwrap()
             .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                name != "ProCraft.json" && !name.to_string_lossy().starts_with("ProCraft-deletion-")
+                    && !name.to_string_lossy().starts_with("ProCraft-stack-deletion-") && e.path().is_file()
+            })
             .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
             .collect()
+    }
+
+    /// The folder's artwork packages, wherever they are in it, by where they are from its top
+    /// ("Stack/Dragon.procraft" and the like): what the gallery holds, as the folder keeps it.
+    /// The plugin's own (its shared file, a stack's id) and anything else left out.
+    fn folder_packages(&self) -> BTreeSet<String> {
+        fn walk(dir: &Path, under: &str, out: &mut BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let at = if under.is_empty() { name.clone() } else { format!("{under}/{name}") };
+                if entry.path().is_dir() {
+                    walk(&entry.path(), &at, out);
+                } else if at.ends_with(".procraft") {
+                    out.insert(at);
+                }
+            }
+        }
+        let mut packages = BTreeSet::default();
+        walk(&self.folder, "", &mut packages);
+        packages
     }
 
     /// The gallery's artworks, in its order: their names and folders.
@@ -491,7 +537,12 @@ fn a_plugin_names_a_folder_by_its_place_and_the_first_by_id_that_names_one_is_us
 #[test]
 fn a_package_is_named_after_its_artwork_and_never_goes_over_a_file_the_app_didnt_write() {
     use ArtworkKey::Changes;
-    let entry = |name: &str, size: u64, modified_ms: i64| FolderEntry { name: name.to_owned(), size, modified_ms };
+    let entry = |name: &str, size: u64, modified_ms: i64| FolderEntry {
+        name: name.to_owned(),
+        size,
+        modified_ms,
+        folder: false,
+    };
     let write = |name: &str| Plan::Write(name.to_owned());
     let mut records = Records::default();
     // nothing there: its own name, as Share names it
@@ -624,7 +675,7 @@ fn twenty_saves_keep_one_whole_package_in_the_folder() {
         assert_eq!(writes, 20);
         assert_eq!(colours.len(), 20, "each package was the artwork as saved");
         // nothing half written left beside it, in the folder or where packages are made
-        assert!(std::fs::read_dir(&app.folder).unwrap().count() == 1);
+        assert_eq!(app.folder_files().len(), 1, "the whole package once (its shared file isn't an artwork's)");
         assert_eq!(std::fs::read_dir(app.root.join("work")).map_or(0, Iterator::count), 0);
     });
 }
@@ -675,7 +726,7 @@ fn saves_close_together_are_one_package_once_they_stop() {
 
 #[test]
 fn a_write_that_fails_leaves_the_last_good_package() {
-    on_both(|_edition| {
+    on_both(|edition| {
         let app = App::new("failed", &["keep_artworks"]);
         let dir = app.artwork("Kept", [10, 20, 30, 255]);
         app.saved(&dir);
@@ -689,8 +740,13 @@ fn a_write_that_fails_leaves_the_last_good_package() {
             assert_eq!(app.folder_files(), good, "failed write {i}");
             assert_eq!(package_says(good.values().next().unwrap()).0, "Kept");
         }
-        // not a folder out of reach: nothing told
-        assert_eq!(app.told(), Vec::<String>::new());
+        let told = app.told();
+        if edition == Edition::V2 {
+            assert_eq!(told.len(), 1);
+            assert!(told[0].contains("couldn't be pushed"));
+        } else {
+            assert!(told.is_empty());
+        }
         app.access.fail_writes.store(false, Ordering::Relaxed);
         app.save_over(&dir, "Kept", [99, 98, 97, 255]);
         app.saved(&dir);
@@ -701,7 +757,7 @@ fn a_write_that_fails_leaves_the_last_good_package() {
 
 #[test]
 fn a_package_dropped_into_the_folder_comes_into_the_gallery_once() {
-    on_both(|_edition| {
+    on_both(|edition| {
         let app = App::new("dropped", &["bring_in"]);
         let mine = app.artwork("Already here", [5, 5, 5, 255]);
         app.written_elsewhere("From_the_phone.procraft", &package_bytes("From the phone", [0, 128, 255, 255]));
@@ -723,7 +779,14 @@ fn a_package_dropped_into_the_folder_comes_into_the_gallery_once() {
         assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).added, 0);
         app.written_elsewhere("From_the_phone.procraft", &package_bytes("From the phone", [1, 2, 3, 255]));
         assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).added, 1);
-        assert_eq!(app.access.reads.load(Ordering::Relaxed), 2);
+        // version 1 reads it twice (once to bring it in, once when it changed there); version 2
+        // also hashes what it brings in (the same bytes again under a fresh time aren't a change),
+        // and asks what the devices share of it before it takes a file it has no note of
+        let reads = app.access.reads.load(Ordering::Relaxed);
+        match edition {
+            Edition::V1 => assert_eq!(reads, 2),
+            Edition::V2 => assert_eq!(reads, 6),
+        }
     });
 }
 
@@ -824,19 +887,16 @@ fn an_artwork_painted_on_while_its_newer_package_is_read_keeps_what_was_painted(
 fn a_plugins_move_orders_the_gallery_as_a_drag_does() {
     use craft_plugin_host::documents::{DocumentAccess, DocumentError};
     let app = App::new("plugin-move", &[]);
-    let (dragon, other, third) = (app.artwork("Dragon", [2, 2, 2, 255]), app.artwork("Other", [3, 3, 3, 255]), app.artwork("Third", [4, 4, 4, 255]));
+    let (dragon, other, third) = (
+        app.artwork("Dragon", [2, 2, 2, 255]),
+        app.artwork("Other", [3, 3, 3, 255]),
+        app.artwork("Third", [4, 4, 4, 255]),
+    );
     let folders = app.folders();
     folders.note_gallery(PathBuf::from(app.store.root()));
     let documents = crate::documents::AppDocuments { folders: &folders, open: None };
     let (dragon_id, other_id) = (folder_name(&dragon), folder_name(&other));
-    let order = || {
-        documents
-            .list()
-            .unwrap()
-            .iter()
-            .map(|d| d.name.clone())
-            .collect::<Vec<_>>()
-    };
+    let order = || documents.list().unwrap().iter().map(|d| d.name.clone()).collect::<Vec<_>>();
     assert_eq!(order(), ["Third", "Other", "Dragon"]);
 
     // Dragon (last, a new artwork goes first) to the front, by its place there
@@ -851,6 +911,643 @@ fn a_plugins_move_orders_the_gallery_as_a_drag_does() {
     // no such artwork
     assert!(matches!(documents.reorder("zz", None, 0), Err(DocumentError::NotFound(_))));
     let _ = third;
+}
+
+/// A plugin makes a stack of artworks, names it, sees it listed, moves an artwork out of it and in
+/// again, and what isn't so is refused.
+#[test]
+fn a_plugin_makes_and_names_a_stack_and_moves_out_of_it() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, StackEntry};
+    let app = App::new("plugin-stack", &[]);
+    let (dragon, other, third) = (
+        app.artwork("Dragon", [2, 2, 2, 255]),
+        app.artwork("Other", [3, 3, 3, 255]),
+        app.artwork("Third", [4, 4, 4, 255]),
+    );
+    let folders = app.folders();
+    folders.note_gallery(PathBuf::from(app.store.root()));
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let (dragon_id, other_id) = (folder_name(&dragon), folder_name(&other));
+
+    // made of two, named, where its first was (last: a new artwork goes first)
+    let stack = documents.make_stack(&[dragon_id.as_str(), other_id.as_str()], Some("Sketched"), None).unwrap();
+    assert_eq!(stack, StackEntry { stack: stack.stack.clone(), name: "Sketched".into() });
+    assert_eq!(documents.stacks().unwrap(), vec![StackEntry { stack: stack.stack.clone(), name: "Sketched".into() }]);
+    let listed = documents.list().unwrap();
+    assert_eq!(listed[0].name, "Third");
+    assert_eq!(listed[1].stack.as_deref(), Some(stack.stack.as_str()));
+    assert_eq!(listed[2].stack.as_deref(), Some(stack.stack.as_str()));
+    // the stack's own order: as the gallery's was
+    let inside = || -> Vec<String> {
+        documents
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|d| d.stack.as_deref() == Some(stack.stack.as_str()))
+            .map(|d| d.name.clone())
+            .collect()
+    };
+    assert_eq!(inside(), ["Other", "Dragon"]);
+
+    // named again
+    documents.rename_stack(&stack.stack, "Drafts").unwrap();
+    assert_eq!(documents.stacks().unwrap()[0].name, "Drafts");
+
+    // Dragon out of the stack, to the gallery's top, and back in at its end
+    documents.reorder(&dragon_id, Some(""), 0).unwrap();
+    let listed = documents.list().unwrap();
+    assert_eq!(listed[0].name, "Dragon");
+    assert!(listed[0].stack.is_none());
+    documents.reorder(&dragon_id, Some(&stack.stack), 99).unwrap();
+    assert_eq!(inside(), ["Other", "Dragon"]);
+
+    // what isn't so: no such artwork or stack, nothing to hold
+    assert!(matches!(documents.make_stack(&["zz"], None, None), Err(DocumentError::NotFound(_))));
+    assert!(matches!(documents.rename_stack("zz", "X"), Err(DocumentError::NotFound(_))));
+    assert!(matches!(documents.make_stack(&[], None, None), Err(DocumentError::Failed(_))));
+    let _ = third;
+}
+
+/// A stack's artworks are kept in a folder of the folder's, named after the stack; another device's
+/// gallery brings them in and makes the stack for them, and the stacks' order is kept again as the
+/// gallery opens.
+#[test]
+fn a_stacks_artworks_are_kept_in_its_folder_and_come_back_into_it() {
+    EDITION.set(Edition::V2);
+    struct Heard;
+    static HEARD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    impl log::Log for Heard {
+        fn enabled(&self, meta: &log::Metadata) -> bool {
+            meta.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record) {
+            HEARD.lock().unwrap().push(format!("{}", record.args()));
+        }
+        fn flush(&self) {}
+    }
+    let _ = log::set_logger(&Heard);
+    log::set_max_level(log::LevelFilter::Warn);
+    let app = App::new("stacked-folder", &["keep_artworks", "bring_in"]);
+    let (dragon, other) = (app.artwork("Dragon", [2, 2, 2, 255]), app.artwork("Other", [3, 3, 3, 255]));
+    app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    // (stacking moved their folders into the stack's)
+    let (dragon, other) = {
+        let gallery = app.gallery();
+        (
+            gallery.iter().find(|(n, _)| n == "Dragon").unwrap().1.clone(),
+            gallery.iter().find(|(n, _)| n == "Other").unwrap().1.clone(),
+        )
+    };
+    app.saved(&dragon);
+    app.saved(&other);
+    app.done();
+    // the folder has a folder for the stack, its file in it
+    let kept = app.folder.join("Stack");
+    assert!(
+        kept.join("Dragon.procraft").is_file(),
+        "heard {:?} folder {:?}",
+        HEARD.lock().unwrap(),
+        std::fs::read_dir(app.folder.clone())
+            .map(|d| d.flatten().map(|e| e.file_name().to_owned()).collect::<Vec<_>>())
+    );
+    assert!(!app.folder.join("Dragon.procraft").exists(), "at the top it never was");
+
+    // another device's gallery brings them in: the stack made for them, its files in it (its
+    // app's start look brought them in; the gallery's first look brings nothing more)
+    let shared = App::sharing("stacked-shared", &["bring_in"], &app.folder);
+    assert_eq!(shared.gallery().len(), 2, "{:?}", shared.gallery());
+    assert_eq!(shared.plugins.gallery_opened(Arc::clone(&shared.store)), FolderBroughtIn::default());
+    let stacks: Vec<(String, Vec<String>)> = shared
+        .store
+        .list(None)
+        .into_iter()
+        .filter_map(|e| match e {
+            GalleryEntry::Stack { name, artworks, .. } => {
+                Some((name, artworks.iter().map(|a| a.name.clone()).collect()))
+            }
+            GalleryEntry::Artwork { .. } => None,
+        })
+        .collect();
+    assert_eq!(stacks, vec![("Stack".to_owned(), vec!["Dragon".to_owned(), "Other".to_owned()])]);
+
+    // the stacks' order kept again: Dragon (changed there) over Other's place in it
+    app.written_elsewhere("Stack/Dragon.procraft", &package_bytes("Dragon", [40, 50, 60, 255]));
+    let brought = shared.plugins.gallery_opened(Arc::clone(&shared.store));
+    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+    let dragon = {
+        let gallery = shared.gallery();
+        gallery.iter().find(|(n, _)| n == "Dragon").unwrap().1.clone()
+    };
+    let inside = |app: &App| {
+        app.store
+            .list(None)
+            .into_iter()
+            .filter_map(|e| match e {
+                GalleryEntry::Stack { artworks, .. } => Some(artworks.into_iter().map(|a| a.name).collect::<Vec<_>>()),
+                GalleryEntry::Artwork { .. } => None,
+            })
+            .next()
+            .unwrap_or_default()
+    };
+    assert_eq!(inside(&shared), vec!["Dragon", "Other"], "as the folder noted it");
+    assert_eq!(artwork_colour(&dragon), [40, 50, 60, 255]);
+}
+
+/// A stack renamed here, its folder in the storage folder follows: at the next keep the folder is
+/// renamed, its files with it, its own id with them (the same it always was).
+#[test]
+fn a_stack_renamed_here_has_its_folder_renamed_with_its_files() {
+    EDITION.set(Edition::V2);
+    let app = App::new("stack-renamed-here", &["keep_artworks"]);
+    let (dragon, other) = (app.artwork("Dragon", [2, 2, 2, 255]), app.artwork("Other", [3, 3, 3, 255]));
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    let (dragon, other) = {
+        let gallery = app.gallery();
+        (
+            gallery.iter().find(|(n, _)| n == "Dragon").unwrap().1.clone(),
+            gallery.iter().find(|(n, _)| n == "Other").unwrap().1.clone(),
+        )
+    };
+    app.saved(&dragon);
+    app.saved(&other);
+    app.done();
+    assert!(app.folder.join("Stack").join("Dragon.procraft").is_file());
+    assert!(app.folder.join("Stack").join("Stack.json").is_file(), "its own id, with it");
+
+    // named Fables: the folder follows, its files and its id with it
+    app.store.rename_stack(stack, "Fables".into());
+    app.saved(&dragon);
+    app.done();
+    assert!(
+        app.folder.join("Fables").join("Dragon.procraft").is_file(),
+        "its files with it; at {:?}",
+        std::fs::read_dir(&app.folder)
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>())
+    );
+    assert!(app.folder.join("Fables").join("Stack.json").is_file(), "its id with it");
+    assert!(!app.folder.join("Stack").exists(), "the old name gone");
+    let id = {
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(app.folder.join("Fables").join("Stack.json")).unwrap()).unwrap();
+        json["id"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(id.len(), 36, "128 bits of it, nothing of the name in it");
+    assert!(!id.to_lowercase().contains("fables") && !id.to_lowercase().contains("stack"));
+
+    // nothing new at the next look, the files where they are now noted as they were
+    app.switch("bring_in", true);
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    assert_eq!(app.gallery().len(), 2);
+
+    // and the folder follows another device's rename of the stack, by the id: the sync app has
+    // carried the folder's rename itself (the folder here is already as it was named there)
+    let shared = json!({
+        "stacks": { "Legends": { "stack": "", "name": "Legends", "id": id } },
+        "order": serde_json::Value::Null,
+    });
+    std::fs::write(app.folder.join("ProCraft.json"), shared.to_string()).unwrap();
+    std::fs::rename(app.folder.join("Fables"), app.folder.join("Legends")).unwrap();
+    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert_eq!(brought, FolderBroughtIn::default());
+    assert!(app.folder.join("Legends").join("Dragon.procraft").is_file());
+    assert!(!app.folder.join("Fables").exists());
+    // still the same stack of the gallery's: saved, its file written where the folder now has it
+    app.save_over(&dragon, "Dragon", [7, 7, 7, 255]);
+    app.saved(&dragon);
+    assert!(app.folder.join("Legends").join("Dragon.procraft").is_file());
+    assert_eq!(app.gallery().len(), 2, "no second Dragon");
+}
+
+/// A stack renamed here with no document saved in it since still has its folder renamed when the
+/// gallery is looked at: the look goes both ways (what a keep would have done, without the save).
+#[test]
+fn a_stack_renamed_without_a_save_is_followed_when_the_gallery_is_looked_at() {
+    EDITION.set(Edition::V2);
+    let app = App::new("renamed-quiet", &["keep_artworks", "bring_in"]);
+    let (dragon, other) = (app.artwork("Dragon", [2, 2, 2, 255]), app.artwork("Other", [3, 3, 3, 255]));
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    let (dragon, other) = {
+        let gallery = app.gallery();
+        (
+            gallery.iter().find(|(n, _)| n == "Dragon").unwrap().1.clone(),
+            gallery.iter().find(|(n, _)| n == "Other").unwrap().1.clone(),
+        )
+    };
+    app.saved(&dragon);
+    app.saved(&other);
+    app.done();
+    assert!(app.folder.join("Stack").join("Dragon.procraft").is_file());
+
+    // named Fables, nothing saved since: the folder follows at the look, its files and its id with it
+    app.store.rename_stack(stack.clone(), "Fables".into());
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    assert!(app.folder.join("Fables").join("Dragon.procraft").is_file());
+    assert!(app.folder.join("Fables").join("Stack.json").is_file(), "its id with it");
+    assert!(!app.folder.join("Stack").exists(), "the old name gone");
+
+    // named Legends, and its card's Pull asked (the command the card's row runs): the same,
+    // without the gallery being opened
+    app.store.rename_stack(stack, "Legends".into());
+    assert!(app.plugins.run_plugin_command(&format!("{ID}:pull"), json!({})));
+    app.done();
+    assert!(app.folder.join("Legends").join("Dragon.procraft").is_file());
+    assert!(!app.folder.join("Fables").exists(), "the old name gone");
+    // nothing came in or went out of the gallery for it
+    assert_eq!(app.gallery().len(), 2);
+    // and the artwork still kept there is still its own: saved, written where the folder is now
+    app.save_over(&dragon, "Dragon", [7, 7, 7, 255]);
+    app.saved(&dragon);
+    assert!(app.folder.join("Legends").join("Dragon.procraft").is_file());
+    assert!(!app.folder.join("Stack").exists());
+    assert_eq!(app.gallery().len(), 2, "no second Dragon");
+}
+
+/// A stack made in the app: its artworks kept in its folder of the folder's, and the folder's
+/// packages the gallery's exactly — the same files by where they are, as many in the folder as the
+/// gallery holds, and nothing else beside (the plugin's own kept of the count).
+#[test]
+fn a_stack_made_in_the_app_keeps_exactly_the_gallerys_files_in_the_folder() {
+    EDITION.set(Edition::V2);
+    let app = App::new("stack-exact", &["keep_artworks", "bring_in"]);
+    let (dragon, other, third) = (
+        app.artwork("Dragon", [2, 2, 2, 255]),
+        app.artwork("Other", [3, 3, 3, 255]),
+        app.artwork("Third", [4, 4, 4, 255]),
+    );
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    let (dragon, other) = {
+        let gallery = app.gallery();
+        (
+            gallery.iter().find(|(n, _)| n == "Dragon").unwrap().1.clone(),
+            gallery.iter().find(|(n, _)| n == "Other").unwrap().1.clone(),
+        )
+    };
+    app.saved(&dragon);
+    app.saved(&other);
+    app.saved(&third);
+    app.done();
+
+    // exactly the gallery's files, where the folder keeps them: the stack's two in its folder of
+    // the folder's, Third's at the top, nothing else
+    let packages = app.folder_packages();
+    assert_eq!(
+        packages,
+        BTreeSet::from([
+            "Stack/Dragon.procraft".to_owned(),
+            "Stack/Other.procraft".to_owned(),
+            "Third.procraft".to_owned(),
+        ]),
+        "{packages:?}"
+    );
+    assert_eq!(packages.len(), app.gallery().len(), "as many in the folder as the gallery holds");
+    // the stack's own, with it, and no other bookkeeping in it
+    assert!(app.folder.join("Stack").join("Stack.json").is_file());
+    let in_stack = std::fs::read_dir(app.folder.join("Stack"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(in_stack, BTreeSet::from(["Dragon.procraft".to_owned(), "Other.procraft".to_owned(), "Stack.json".to_owned()]));
+
+    // a third artwork of the stack's, saved: the folder takes exactly it, the count still the
+    // gallery's
+    let new = app.artwork("Fourth", [5, 5, 5, 255]);
+    app.store.move_entry(new.to_string_lossy().into_owned(), 0, Some(stack.clone()));
+    app.done();
+    app.saved(&new);
+    app.done();
+    let packages = app.folder_packages();
+    assert_eq!(
+        packages,
+        BTreeSet::from([
+            "Stack/Dragon.procraft".to_owned(),
+            "Stack/Other.procraft".to_owned(),
+            "Stack/Fourth.procraft".to_owned(),
+            "Third.procraft".to_owned(),
+        ]),
+        "{packages:?}"
+    );
+    assert_eq!(packages.len(), app.gallery().len(), "as many in the folder as the gallery holds");
+}
+
+#[test]
+fn push_moves_existing_packages_into_and_out_of_a_stack() {
+    EDITION.set(Edition::V2);
+    let app = App::new("push-stack-moves", &["keep_artworks"]);
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    let other = app.artwork("Other", [3, 3, 3, 255]);
+    let third = app.artwork("Third", [4, 4, 4, 255]);
+    for artwork in [&dragon, &other, &third] {
+        app.saved(artwork);
+    }
+    let dragon_bytes = std::fs::read(app.folder.join("Dragon.procraft")).unwrap();
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    let push = || {
+        assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+        app.done();
+    };
+    push();
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from(["Stack/Dragon.procraft".into(), "Stack/Other.procraft".into(), "Third.procraft".into()])
+    );
+    assert_eq!(std::fs::read(app.folder.join("Stack/Dragon.procraft")).unwrap(), dragon_bytes);
+
+    let dragon = app.gallery().into_iter().find(|(name, _)| name == "Dragon").unwrap().1;
+    app.store.move_entry(dragon.to_string_lossy().into_owned(), 0, Some(app.store.root()));
+    app.store.move_entry(third.to_string_lossy().into_owned(), 0, Some(stack));
+    push();
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from(["Dragon.procraft".into(), "Stack/Other.procraft".into(), "Stack/Third.procraft".into()])
+    );
+    assert_eq!(std::fs::read(app.folder.join("Dragon.procraft")).unwrap(), dragon_bytes);
+}
+
+#[test]
+fn push_reports_and_retries_a_stack_move_that_the_folder_refused() {
+    EDITION.set(Edition::V2);
+    let app = App::new("push-stack-refused", &["keep_artworks"]);
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    let other = app.artwork("Other", [3, 3, 3, 255]);
+    app.saved(&dragon);
+    app.saved(&other);
+    app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    app.access.fail_renames.store(true, Ordering::Relaxed);
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(app.told().iter().any(|message| message.contains("2 failed")));
+    assert_eq!(app.folder_packages(), BTreeSet::from(["Dragon.procraft".into(), "Other.procraft".into()]));
+
+    app.access.fail_renames.store(false, Ordering::Relaxed);
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(app.folder_packages(), BTreeSet::from(["Stack/Dragon.procraft".into(), "Stack/Other.procraft".into()]));
+}
+
+#[test]
+fn manual_sync_reports_a_refused_stack_folder_rename() {
+    EDITION.set(Edition::V2);
+    let app = App::new("stack-rename-feedback", &["keep_artworks", "bring_in"]);
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    let other = app.artwork("Other", [3, 3, 3, 255]);
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    for (_, artwork) in app.gallery() {
+        app.saved(&artwork);
+    }
+    app.store.rename_stack(stack, "Fables".into());
+    app.access.fail_renames.store(true, Ordering::Relaxed);
+    for action in ["push", "pull"] {
+        assert!(app.plugins.plugin_command_brought(&format!("{ID}:{action}")).is_some());
+        app.done();
+        let notice = app.plugins.take_plugin_notice().unwrap();
+        assert!(!notice.contains("0 failed"), "{notice}");
+    }
+    assert!(app.folder.join("Stack/Dragon.procraft").exists());
+    assert!(!app.folder.join("Fables").exists());
+}
+
+#[test]
+fn a_folder_move_never_replaces_an_existing_destination() {
+    let app = App::new("move-destination-exists", &[]);
+    let source = app.folder.join("source.procraft");
+    let destination = app.folder.join("destination.procraft");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&destination, b"destination").unwrap();
+    assert!(PlainFolderAccess
+        .rename(app.folder.to_string_lossy().into_owned(), "source.procraft".into(), "destination.procraft".into())
+        .is_err());
+    assert_eq!(std::fs::read(source).unwrap(), b"source");
+    assert_eq!(std::fs::read(destination).unwrap(), b"destination");
+}
+
+/// A stack's folder renamed outside the apps (by the sync app, or by hand in the Files app), its
+/// own id with it in its `Stack.json`: the gallery's stack follows the folder's new name, nothing
+/// brought in again, and the files where the folder now has them.
+#[test]
+fn a_stack_folder_renamed_outside_the_apps_is_followed_not_brought_in_again() {
+    EDITION.set(Edition::V2);
+    let app = App::new("renamed-external", &["keep_artworks", "bring_in"]);
+    let (dragon, other) = (app.artwork("Dragon", [2, 2, 2, 255]), app.artwork("Other", [3, 3, 3, 255]));
+    let _stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    let (dragon, other) = {
+        let gallery = app.gallery();
+        (
+            gallery.iter().find(|(n, _)| n == "Dragon").unwrap().1.clone(),
+            gallery.iter().find(|(n, _)| n == "Other").unwrap().1.clone(),
+        )
+    };
+    app.saved(&dragon);
+    app.saved(&other);
+    app.done();
+    assert_eq!(app.folder_packages().len(), app.gallery().len());
+
+    // renamed outside the apps: the folder's name changed, its files and its id with it, nothing
+    // said to the app about it
+    std::fs::rename(app.folder.join("Stack"), app.folder.join("Tales")).unwrap();
+    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert_eq!(brought, FolderBroughtIn::default(), "followed, nothing brought in: {brought:?}");
+    assert_eq!(app.gallery().len(), 2, "nothing twice");
+    // the gallery's stack named as its folder now is, its artworks still in it
+    let stacks: Vec<(String, Vec<String>)> = app
+        .store
+        .list(None)
+        .into_iter()
+        .filter_map(|e| match e {
+            GalleryEntry::Stack { name, artworks, .. } => {
+                Some((name, artworks.iter().map(|a| a.name.clone()).collect()))
+            }
+            GalleryEntry::Artwork { .. } => None,
+        })
+        .collect();
+    assert_eq!(stacks, vec![("Tales".to_owned(), vec!["Other".to_owned(), "Dragon".to_owned()])], "{stacks:?}");
+    // and the files where the folder now has them, as many as the gallery holds
+    let packages = app.folder_packages();
+    assert_eq!(
+        packages,
+        BTreeSet::from(["Tales/Dragon.procraft".to_owned(), "Tales/Other.procraft".to_owned()]),
+        "{packages:?}"
+    );
+    assert_eq!(packages.len(), app.gallery().len(), "as many in the folder as the gallery holds");
+
+    // saved here as it was: written where the folder now has it, never a second file
+    app.save_over(&dragon, "Dragon", [7, 7, 7, 255]);
+    app.saved(&dragon);
+    assert!(app.folder.join("Tales").join("Dragon.procraft").is_file());
+    assert!(!app.folder.join("Stack").exists(), "the old name not put back");
+    assert_eq!(app.folder_packages().len(), app.gallery().len(), "as many in the folder as the gallery holds");
+    // the gallery looked at again: still nothing twice
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    assert_eq!(app.gallery().len(), 2);
+}
+
+/// The folder picked again (this device's notes of it gone with it), its gallery as it was: what
+/// the devices shared of the folder's files says of each, and nothing comes in twice for what the
+/// gallery already has as it is.
+#[test]
+fn a_folder_picked_again_with_its_gallery_kept_brings_nothing_twice() {
+    EDITION.set(Edition::V2);
+    let app = App::new("picked-again", &["keep_artworks", "bring_in"]);
+    let (dragon, other) = (app.artwork("Dragon", [2, 2, 2, 255]), app.artwork("Other", [3, 3, 3, 255]));
+    let _stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    let (dragon, other) = {
+        let gallery = app.gallery();
+        (
+            gallery.iter().find(|(n, _)| n == "Dragon").unwrap().1.clone(),
+            gallery.iter().find(|(n, _)| n == "Other").unwrap().1.clone(),
+        )
+    };
+    app.saved(&dragon);
+    app.saved(&other);
+    app.done();
+    let before = app.gallery();
+
+    // the same folder picked again: the notes of it gone with the picking
+    assert!(app.plugins.set_folder(
+        format!("{ID}.folder"),
+        app.folder.to_string_lossy().into_owned(),
+        "Synced".to_owned()
+    ));
+    app.done();
+    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert_eq!(
+        (brought.added, brought.updated, brought.copies),
+        (0, 0, 0),
+        "what the gallery has, as the folder has it"
+    );
+    assert_eq!(app.gallery(), before, "nothing twice");
+    // and the two are still the app's own: saved, written over what is theirs, not beside it
+    app.save_over(&dragon, "Dragon", [7, 7, 7, 255]);
+    app.saved(&dragon);
+    app.done();
+    let files = |folder: &Path| {
+        std::fs::read_dir(folder.join("Stack"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file() && e.file_name() != "Stack.json")
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(files(&app.folder), ["Dragon.procraft", "Other.procraft"], "over its own, not beside it");
+    assert_eq!(app.gallery().len(), 2, "no second Dragon");
+    let _ = other;
+}
+
+/// The devices' shared say of the folder's files is what makes that work: two devices, one of
+/// which never wrote a file, agreeing on it by what it holds.
+#[test]
+fn two_devices_agree_on_what_each_holds_by_what_they_share() {
+    EDITION.set(Edition::V2);
+    let app = App::new("agree", &["keep_artworks", "bring_in"]);
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.saved(&dragon);
+    app.done();
+
+    // another device, the same folder, a gallery of its own: what it never wrote comes in as its
+    // own, and what the devices share of it goes with the folder's file
+    let shared = App::sharing("agree-shared", &["keep_artworks", "bring_in"], &app.folder);
+    // (its app's start look brought it in; the gallery's first look brings nothing more)
+    assert_eq!(shared.gallery().len(), 1);
+    assert_eq!(shared.plugins.gallery_opened(Arc::clone(&shared.store)), FolderBroughtIn::default());
+    shared.done();
+    // written back: the folder's file says what the other device's document is
+    let shared_says = || -> String {
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(app.folder.join("ProCraft.json")).unwrap_or_default())
+                .unwrap_or(serde_json::Value::Null);
+        if json.is_null() {
+            eprintln!(
+                "NO SHARED; folder at {:?}",
+                std::fs::read_dir(&app.folder)
+                    .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>())
+            );
+        }
+        json["files"]["Dragon.procraft"].to_string()
+    };
+    let theirs = shared_says();
+    assert!(theirs.contains(r#""digest""#) && theirs.contains(r#""named":"Dragon""#), "{theirs}");
+
+    // the same bytes again under a fresh time on the other device's gallery (a copy of its file
+    // made there): not a change, by what the devices share
+    let file = app.folder.join("Dragon.procraft");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+    assert_eq!(shared.plugins.gallery_opened(Arc::clone(&shared.store)), FolderBroughtIn::default());
+    assert_eq!(shared.gallery().len(), 1, "the copy isn't a change");
+
+    // and it stays said after the other device kept its own again (the two write the same of it)
+    shared.save_over(
+        &shared.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1,
+        "Dragon",
+        [70, 80, 90, 255],
+    );
+    shared.saved(&shared.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1);
+    shared.done();
+    assert_ne!(shared_says(), theirs, "what it holds now, said");
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).updated, 1, "the newer comes in here");
+}
+
+/// A folder of documents made outside the apps (a hand, another device's older app) comes in as a
+/// stack of the gallery's: its own id made for it, its files brought in, nothing twice.
+#[test]
+fn a_folder_made_outside_the_apps_is_adopted_as_a_stack() {
+    EDITION.set(Edition::V2);
+    let app = App::new("adopted", &["bring_in"]);
+    let by_hand = app.folder.join("By hand");
+    std::fs::create_dir_all(&by_hand).unwrap();
+    std::fs::write(by_hand.join("Found.procraft"), package_bytes("Found", [9, 8, 7, 255])).unwrap();
+    std::fs::write(by_hand.join("notes.txt"), b"not a package").unwrap();
+    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert_eq!(brought.added, 1);
+    assert!(by_hand.join("Stack.json").is_file(), "its own id made for it");
+    let stacks: Vec<(String, Vec<String>)> = app
+        .store
+        .list(None)
+        .into_iter()
+        .filter_map(|e| match e {
+            GalleryEntry::Stack { name, artworks, .. } => {
+                Some((name, artworks.iter().map(|a| a.name.clone()).collect()))
+            }
+            GalleryEntry::Artwork { .. } => None,
+        })
+        .collect();
+    assert_eq!(stacks, vec![("By hand".to_owned(), vec!["Found".to_owned()])]);
+    // not twice
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    assert_eq!(app.gallery().len(), 1);
+}
+
+/// A copy of a file made in the folder itself (its bytes the same, its time fresh) is no change:
+/// nothing comes in twice for it. Changed, it does.
+#[test]
+fn a_copy_of_a_file_made_in_the_folder_isnt_a_change() {
+    EDITION.set(Edition::V2);
+    let app = App::new("copied", &["keep_artworks", "bring_in"]);
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.saved(&dragon);
+    app.done();
+    assert_eq!(app.gallery().len(), 1);
+    let file = app.folder.join("Dragon.procraft");
+    let bytes = std::fs::read(&file).unwrap();
+    // copied in place: the same bytes, its time fresh
+    std::fs::write(&file, &bytes).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    assert_eq!(app.gallery().len(), 1, "the copy isn't a change");
+
+    // changed there (the same size, other bytes): it comes in over the gallery's
+    let theirs = package_bytes("Dragon", [70, 80, 90, 255]);
+    std::fs::write(&file, &theirs).unwrap();
+    let later = later + Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+    assert_eq!(app.gallery().len(), 1, "over it, not beside it");
+    let dragon = app.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
+    assert_eq!(artwork_colour(&dragon), [70, 80, 90, 255]);
 }
 
 /// An artwork is in use from the moment it is opened, not only once it is kept saved in its folder: a
@@ -909,7 +1606,7 @@ fn a_plugins_import_never_takes_the_folder_of_an_artwork_just_opened() {
 
 #[test]
 fn an_artwork_changed_on_both_sides_is_kept_both_ways() {
-    on_both(|_edition| {
+    on_both(|edition| {
         let app = App::new("both", &["keep_artworks", "bring_in"]);
         let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
         app.saved(&dragon);
@@ -928,21 +1625,770 @@ fn an_artwork_changed_on_both_sides_is_kept_both_ways() {
         assert_eq!(app.folder_files().get("Dragon.procraft"), Some(&theirs), "the folder's left as it was");
         // not brought in twice
         assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
-        // writing again: ours goes there (theirs is kept as the copy), and the copy has a file of its own
+        // Writing again keeps both versions. Version 2 leaves the incoming file associated with
+        // the imported copy, so deleting the old artwork cannot remove the incoming file.
         app.switch("keep_artworks", true);
         app.saved(&dragon);
         app.saved(&copy);
         let files = app.folder_files();
-        assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft", "Dragon_from_folder.procraft"]);
-        assert_eq!(package_says(files.get("Dragon_from_folder.procraft").unwrap()).0, "Dragon (from folder)");
+        let ours = if edition == Edition::V2 {
+            assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft", "Dragon_2.procraft"]);
+            assert_eq!(files.get("Dragon.procraft"), Some(&theirs));
+            "Dragon_2.procraft"
+        } else {
+            assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft", "Dragon_from_folder.procraft"]);
+            assert_eq!(package_says(files.get("Dragon_from_folder.procraft").unwrap()).0, "Dragon (from folder)");
+            "Dragon.procraft"
+        };
         // an artwork open here is changed here: never brought in over
-        app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [1, 1, 1, 255]));
+        app.written_elsewhere(ours, &package_bytes("Dragon", [1, 1, 1, 255]));
         let open = CanvasSession::open(dragon.to_string_lossy().into_owned()).unwrap();
         opened(&dragon, Arc::downgrade(&open));
         let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
         assert_eq!((brought.updated, brought.copies), (0, 1));
         assert!(dragon.exists());
     });
+}
+
+#[test]
+fn deleting_the_local_side_of_a_conflict_never_removes_the_incoming_file() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-after-conflict", &["keep_artworks", "bring_in"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let local = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.saved(&local);
+    app.switch("keep_artworks", false);
+    app.save_over(&local, "Dragon", [11, 12, 13, 255]);
+    let theirs = package_bytes("Dragon", [70, 80, 90, 255]);
+    app.written_elsewhere("Dragon.procraft", &theirs);
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).copies, 1);
+    let copy = app.gallery().into_iter().find(|(name, _)| name == "Dragon (from folder)").unwrap().1;
+    app.switch("keep_artworks", true);
+    assert!(app.store.delete(local.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(std::fs::read(app.folder.join("Dragon.procraft")).unwrap(), theirs);
+    assert_eq!(artwork_colour(&copy), [70, 80, 90, 255]);
+    assert!(app.store.delete(copy.to_string_lossy().into_owned()));
+    app.done();
+    assert!(!app.folder.join("Dragon.procraft").exists(), "the incoming file belongs to the imported copy");
+}
+
+#[test]
+fn deleting_an_ambiguous_synced_copy_preserves_the_other_gallery_copy() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-ambiguous-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let b = App::sharing("deletion-ambiguous-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let original = b.gallery()[0].1.clone();
+    a.store.rename(artwork.to_string_lossy().into_owned(), "Wyvern".into());
+    a.saved(&artwork);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let copy = b.gallery().into_iter().find(|(name, _)| name == "Wyvern").unwrap().1;
+    assert!(b.store.delete(copy.to_string_lossy().into_owned()));
+    b.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(original.exists(), "an ambiguous earlier copy must not be deleted");
+}
+
+#[test]
+fn deleting_an_artwork_automatically_removes_only_its_unchanged_synced_file() {
+    EDITION.set(Edition::V2);
+    let app = App::new("automatic-delete", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    let other = app.artwork("Other", [4, 5, 6, 255]);
+    app.saved(&dragon);
+    app.saved(&other);
+    app.written_elsewhere("Unrelated.procraft", &package_bytes("Unrelated", [8, 8, 8, 255]));
+    assert!(app.store.delete(dragon.to_string_lossy().into_owned()));
+    app.done();
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from(["Other.procraft".into(), "Unrelated.procraft".into()])
+    );
+    assert!(app.told().iter().any(|message| message.contains("1 deleted")));
+}
+
+#[test]
+fn folder_deletion_can_be_disabled_and_reenabled_without_losing_the_pending_deletion() {
+    EDITION.set(Edition::V2);
+    let app = App::new("folder-delete-switch", &["keep_artworks", "bring_in"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    let file = app.folder.join("Dragon.procraft");
+    let original = std::fs::read(&file).unwrap();
+    app.switch("delete_from_folder", false);
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    app.done();
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert!(!app.plugins.action_badged(&format!("{ID}.push_gallery")));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(std::fs::read(&file).unwrap(), original, "manual Push respects the switch");
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    assert!(app.gallery().is_empty(), "the unchanged retained file is not imported again");
+
+    let restarted = Plugins::with_store(app.root.join("plugins").to_string_lossy().into_owned());
+    restarted.use_folder_access(Arc::new(PlainFolderAccess), app.root.join("restart-work").to_string_lossy().into_owned());
+    restarted.use_path_access(Arc::new(PlainFolderAccess));
+    for line in app.plugins.kept_lines() {
+        let (key, value) = line.split_once(' ').unwrap();
+        restarted.read_kept(key.to_owned(), value.to_owned());
+    }
+    restarted.gallery_opened(Arc::clone(&app.store));
+    assert!(restarted.plugin_command_brought(&format!("{ID}:push")).is_some());
+    quiet(&restarted);
+    assert_eq!(std::fs::read(&file).unwrap(), original, "the switch stays off after restart");
+    assert!(restarted.set_switch(format!("{ID}.delete_from_folder"), true));
+    quiet(&restarted);
+    assert!(restarted.action_badged(&format!("{ID}.push_gallery")));
+    assert!(restarted.plugin_command_brought(&format!("{ID}:push")).is_some());
+    quiet(&restarted);
+    assert!(!file.exists(), "Push applies the retained deletion after it is reenabled");
+}
+
+#[test]
+fn deletion_propagates_with_the_folder_copy_retained() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-retained-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    a.switch("delete_from_folder", false);
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let b = App::sharing("deletion-retained-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.switch("delete_from_folder", false);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert_eq!(b.gallery().len(), 1);
+
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    assert!(a.folder.join("Dragon.procraft").exists());
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    b.done();
+    assert!(b.gallery().is_empty(), "the other gallery inherits the deletion");
+    assert!(a.folder.join("Dragon.procraft").exists(), "both devices retained the folder copy");
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(b.gallery().is_empty(), "the retained package is not imported again");
+    let c = App::sharing("deletion-retained-c", &["bring_in"], &a.folder);
+    c.plugins.gallery_opened(Arc::clone(&c.store));
+    assert!(c.gallery().is_empty(), "a new device does not import the deleted version");
+}
+
+#[test]
+fn deletion_propagates_after_the_folder_file_disappears() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-removed-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let b = App::sharing("deletion-removed-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert_eq!(b.gallery().len(), 1);
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    assert!(!a.folder.join("Dragon.procraft").exists());
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    b.done();
+    assert!(b.gallery().is_empty());
+}
+
+#[test]
+fn deletion_does_not_remove_a_concurrently_edited_artwork() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-conflict-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let b = App::sharing("deletion-conflict-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let local = b.gallery()[0].1.clone();
+    b.save_over(&local, "Dragon", [9, 8, 7, 255]);
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert_eq!(b.gallery().len(), 1);
+    assert_eq!(artwork_colour(&local), [9, 8, 7, 255]);
+    b.saved(&local);
+    assert!(!b.folder_packages().is_empty(), "the edited artwork can still be pushed");
+}
+
+#[test]
+fn a_remote_deletion_waits_until_an_open_artwork_is_closed() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-open-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let b = App::sharing("deletion-open-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let local = b.gallery()[0].1.clone();
+    let open = CanvasSession::open(local.to_string_lossy().into_owned()).unwrap();
+    opened(&local, Arc::downgrade(&open));
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(local.exists(), "an open artwork must not be deleted");
+    drop(open);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(!local.exists(), "the unchanged artwork can be deleted after it closes");
+}
+
+#[test]
+fn deleting_a_stack_propagates_its_artworks_and_the_empty_stack() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-stack-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let dragon = a.artwork("Dragon", [1, 2, 3, 255]);
+    let other = a.artwork("Other", [4, 5, 6, 255]);
+    let stack = a.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    a.done();
+    let mut b = App::sharing("deletion-stack-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.store = ArtworkStore::open_keeping_empty_stacks(b.store.root());
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(matches!(b.store.list(None).as_slice(), [GalleryEntry::Stack { .. }]));
+    assert!(a.store.delete(stack));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    b.done();
+    assert!(b.store.list(None).is_empty(), "the other gallery removes the deleted stack");
+}
+
+#[test]
+fn a_deleted_empty_stack_is_notified_and_removed_on_another_device() {
+    EDITION.set(Edition::V2);
+    let mut a = App::new("deletion-empty-stack-a", &["keep_artworks", "bring_in"]);
+    a.store = ArtworkStore::open_keeping_empty_stacks(a.store.root());
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    let stack = a.store.stack(vec![artwork.to_string_lossy().into_owned()]);
+    a.done();
+    let mut b = App::sharing("deletion-empty-stack-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.store = ArtworkStore::open_keeping_empty_stacks(b.store.root());
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let artwork = a.gallery()[0].1.clone();
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(matches!(b.store.list(None).as_slice(), [GalleryEntry::Stack { artworks, .. }] if artworks.is_empty()));
+    assert!(a.store.delete(stack));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(b.store.list(None).is_empty(), "an empty stack deletion is propagated");
+}
+
+#[test]
+fn a_renamed_stack_is_preserved_when_another_device_deletes_it() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-renamed-stack-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    let stack = a.store.stack(vec![artwork.to_string_lossy().into_owned()]);
+    a.done();
+    let mut b = App::sharing("deletion-renamed-stack-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.store = ArtworkStore::open_keeping_empty_stacks(b.store.root());
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let local_stack = match &b.store.list(None)[0] {
+        GalleryEntry::Stack { dir, .. } => dir.clone(),
+        _ => panic!("expected a stack"),
+    };
+    b.switch("keep_artworks", false);
+    b.store.rename_stack(local_stack, "Local name".into());
+    assert!(a.store.delete(stack));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(matches!(b.store.list(None).as_slice(), [GalleryEntry::Stack { name, .. }] if name == "Local name"));
+}
+
+#[test]
+fn a_concurrent_folder_edit_keeps_its_identity_after_a_deletion_conflict() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-folder-conflict-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let b = App::sharing("deletion-folder-conflict-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let edited = b.gallery()[0].1.clone();
+    b.save_over(&edited, "Dragon", [7, 8, 9, 255]);
+    b.saved(&edited);
+    let remote_colour = package_says(&std::fs::read(a.folder.join("Dragon.procraft")).unwrap()).1;
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let restored = a.gallery()[0].1.clone();
+    assert_eq!(artwork_colour(&restored), remote_colour);
+    assert!(a.store.delete(restored.to_string_lossy().into_owned()));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(b.gallery().is_empty(), "the edited version's later deletion propagates too");
+}
+
+#[test]
+fn deletion_covers_earlier_versions_delivered_after_the_deletion() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-old-version-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let first = std::fs::read(a.folder.join("Dragon.procraft")).unwrap();
+    let b = App::sharing("deletion-old-version-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    a.save_over(&artwork, "Dragon", [4, 5, 6, 255]);
+    a.saved(&artwork);
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    std::fs::write(a.folder.join("Dragon.procraft"), &first).unwrap();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    b.done();
+    assert!(b.gallery().is_empty(), "the earlier version is also deleted");
+    assert!(!a.folder.join("Dragon.procraft").exists());
+    std::fs::write(a.folder.join("Dragon.procraft"), &first).unwrap();
+    let c = App::sharing("deletion-old-version-c", &["bring_in"], &a.folder);
+    c.plugins.gallery_opened(Arc::clone(&c.store));
+    assert!(c.gallery().is_empty(), "a new device does not import an older version");
+}
+
+#[test]
+fn restoring_a_deleted_artwork_does_not_delete_it_again() {
+    EDITION.set(Edition::V2);
+    let app = App::new("deletion-restored", &["keep_artworks", "bring_in"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    let backup = app.root.join("trash-copy");
+    std::fs::rename(&artwork, &backup).unwrap();
+    app.store.notify_deleted(vec![folder_name(&artwork)]);
+    app.done();
+    std::fs::rename(&backup, &artwork).unwrap();
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert!(artwork.exists(), "a restored artwork must not be deleted again");
+    assert!(app.plugins.action_badged(&format!("{ID}.push_gallery")));
+    assert!(app.plugins.run_plugin_command(&format!("{ID}:push"), json!({})));
+    app.done();
+    assert!(artwork.exists());
+    assert_eq!(app.folder_packages().len(), 1, "the restored artwork gets a new synced copy");
+}
+
+#[test]
+fn a_deletion_delivered_after_its_package_is_still_applied() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-late-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    a.switch("delete_from_folder", false);
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    let deletion = std::fs::read_dir(&a.folder).unwrap().flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("ProCraft-deletion-")).unwrap().path();
+    let bytes = std::fs::read(&deletion).unwrap();
+    std::fs::remove_file(&deletion).unwrap();
+    let b = App::sharing("deletion-late-b", &["bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert_eq!(b.gallery().len(), 1);
+    std::fs::write(&deletion, bytes).unwrap();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(b.gallery().is_empty(), "the late deletion is applied to the imported version");
+}
+
+#[test]
+fn deletion_propagates_when_the_artwork_arrives_before_its_identity() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-identity-late-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let metadata = a.folder.join("ProCraft.json");
+    let shared = std::fs::read(&metadata).unwrap();
+    std::fs::remove_file(&metadata).unwrap();
+    let b = App::sharing("deletion-identity-late-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert_eq!(b.gallery().len(), 1);
+    assert!(b.plugins.run_plugin_command(&format!("{ID}:push"), json!({})));
+    b.done();
+    std::fs::write(&metadata, shared).unwrap();
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(b.gallery().is_empty(), "a late identity must not prevent the deletion");
+}
+
+#[test]
+fn a_deletion_made_before_the_shared_identity_arrives_still_propagates() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-identity-missing-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let metadata = a.folder.join("ProCraft.json");
+    let shared = std::fs::read(&metadata).unwrap();
+    std::fs::remove_file(&metadata).unwrap();
+    let b = App::sharing("deletion-identity-missing-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    let local = b.gallery()[0].1.clone();
+    assert!(b.store.delete(local.to_string_lossy().into_owned()));
+    b.done();
+    std::fs::write(&metadata, shared).unwrap();
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    assert!(!artwork.exists(), "a deletion of an unidentified copy is matched by its verified version");
+}
+
+#[test]
+fn malformed_deletion_records_stop_pull_instead_of_resurrecting_files() {
+    EDITION.set(Edition::V2);
+    let app = App::new("deletion-malformed", &["bring_in"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [1, 2, 3, 255]));
+    std::fs::write(app.folder.join("ProCraft-deletion-broken.json"), b"not json").unwrap();
+    assert!(app.plugins.run_plugin_command(&format!("{ID}:pull"), json!({})));
+    app.done();
+    assert!(app.gallery().is_empty());
+    assert!(app.told().iter().any(|message| message.contains("deletion record couldn't be read")));
+}
+
+#[test]
+fn manual_pull_confirms_deletions_and_automatic_pulls_do_not_bypass_confirmation() {
+    EDITION.set(Edition::V2);
+    let a = App::new("deletion-confirm-a", &["keep_artworks", "bring_in"]);
+    a.plugins.gallery_opened(Arc::clone(&a.store));
+    let artwork = a.artwork("Dragon", [1, 2, 3, 255]);
+    a.saved(&artwork);
+    let b = App::sharing("deletion-confirm-b", &["keep_artworks", "bring_in"], &a.folder);
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert!(a.store.delete(artwork.to_string_lossy().into_owned()));
+    a.done();
+    assert!(b.plugins.run_plugin_command(&format!("{ID}:pull"), json!({})));
+    b.done();
+    assert_eq!(b.gallery().len(), 1);
+    assert!(b.told().iter().any(|message| message.contains("delete: Dragon")));
+    b.plugins.gallery_opened(Arc::clone(&b.store));
+    assert_eq!(b.gallery().len(), 1, "an automatic pull does not bypass confirmation");
+    assert!(b.plugins.run_plugin_command(&format!("{ID}:pull"), json!({})));
+    b.done();
+    assert!(b.gallery().is_empty());
+}
+
+#[test]
+fn unpublished_deletion_is_pending_even_when_folder_removal_is_disabled() {
+    EDITION.set(Edition::V2);
+    let app = App::new("deletion-unpublished", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    app.switch("delete_from_folder", false);
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    app.access.fail_writes.store(true, Ordering::Relaxed);
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.plugins.action_badged(&format!("{ID}.push_gallery")));
+    app.access.fail_writes.store(false, Ordering::Relaxed);
+    assert!(app.plugins.run_plugin_command(&format!("{ID}:push"), json!({})));
+    app.done();
+    assert!(!app.plugins.action_badged(&format!("{ID}.push_gallery")));
+    assert!(app.folder.join("Dragon.procraft").exists());
+}
+
+#[test]
+fn disabling_folder_deletion_clears_its_failed_push_indicator() {
+    EDITION.set(Edition::V2);
+    let app = App::new("folder-delete-failed-switch", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    app.access.fail_removes.store(true, Ordering::Relaxed);
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    let badge = format!("{ID}.push_gallery");
+    assert!(app.plugins.action_badged(&badge));
+    app.switch("delete_from_folder", false);
+    assert!(!app.plugins.action_badged(&badge));
+    assert!(app.folder.join("Dragon.procraft").exists());
+    app.access.fail_removes.store(false, Ordering::Relaxed);
+    app.switch("delete_from_folder", true);
+    assert!(app.plugins.action_badged(&badge));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(!app.plugins.action_badged(&badge));
+    assert!(!app.folder.join("Dragon.procraft").exists());
+}
+
+#[test]
+fn push_removes_a_deleted_file_with_unchanged_content_and_a_new_timestamp() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-retouched", &["keep_artworks"]);
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    let path = app.folder.join("Dragon.procraft");
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap()
+        .set_modified(modified + Duration::from_secs(5)).unwrap();
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    app.done();
+    assert!(path.exists(), "the deletion was not notified");
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(!path.exists());
+}
+
+#[test]
+fn push_uses_matching_shared_fingerprint_for_a_legacy_deletion() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-legacy", &["keep_artworks"]);
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    let note = app.plugins.folder_grants(ID).notes_path("folder").unwrap();
+    let mut notes: serde_json::Value = serde_json::from_slice(&std::fs::read(&note).unwrap()).unwrap();
+    assert!(notes["files"]["Dragon.procraft"].as_object_mut().unwrap().remove("digest").is_some());
+    std::fs::write(&note, serde_json::to_vec(&notes).unwrap()).unwrap();
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(!app.folder.join("Dragon.procraft").exists());
+}
+
+#[test]
+fn push_reports_and_preserves_a_deleted_files_unverified_copy() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-unverified", &["keep_artworks"]);
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    let note = app.plugins.folder_grants(ID).notes_path("folder").unwrap();
+    for path in [note, app.folder.join("ProCraft.json")] {
+        let mut notes: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(notes["files"]["Dragon.procraft"].as_object_mut().unwrap().remove("digest").is_some());
+        std::fs::write(path, serde_json::to_vec(&notes).unwrap()).unwrap();
+    }
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(app.folder.join("Dragon.procraft").exists());
+    assert!(app.told().iter().any(|message| message.contains("1 changed or unverified files kept")));
+    assert!(app.plugins.action_badged(&format!("{ID}.push_gallery")));
+    std::fs::remove_file(app.folder.join("Dragon.procraft")).unwrap();
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(app.plugins.action_badged(&format!("{ID}.push_gallery")), "the unverified deletion still needs attention");
+}
+
+#[test]
+fn push_badge_tracks_pending_work_and_failed_deletions() {
+    EDITION.set(Edition::V2);
+    let app = App::new("push-badge", &["keep_artworks"]);
+    let key = format!("{ID}.push_gallery");
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    app.done();
+    assert!(!app.plugins.action_badged(&key));
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    app.done();
+    assert!(app.plugins.action_badged(&key), "new artwork needs a push");
+    assert!(app.plugins.gallery_action_brought(&key).is_some());
+    app.done();
+    assert!(!app.plugins.action_badged(&key), "successful Push clears the badge");
+    app.access.fail_removes.store(true, Ordering::Relaxed);
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.plugins.action_badged(&key), "failed deletion needs a retry");
+    app.access.fail_removes.store(false, Ordering::Relaxed);
+    assert!(app.plugins.gallery_action_brought(&key).is_some());
+    app.done();
+    assert!(!app.plugins.action_badged(&key), "successful retry clears the badge");
+}
+
+#[test]
+fn recent_sync_activity_keeps_the_last_ten_and_clears_after_a_successful_push() {
+    EDITION.set(Edition::V2);
+    let app = App::new("recent-sync-activity", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    let mut event = crate::project::document_saved(&artwork);
+    for n in 0..12 {
+        event["name"] = json!(format!("Artwork {n}"));
+        app.plugins.hooks().post_v2(crate::plugin_host::PluginEvent::DocumentSave, &event);
+    }
+    app.done();
+    let activity = || {
+        crate::plugin_api::Kept::read(Some(&app.root.join("plugins")), ID)
+            .storage.get("recent_activity").cloned().unwrap()
+    };
+    let entries = activity();
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 10);
+    assert_eq!(entries.first(), Some(&json!("Artwork saved: Artwork 2")));
+    assert_eq!(entries.last(), Some(&json!("Artwork saved: Artwork 11")));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:activity")).is_some());
+    app.done();
+    assert_eq!(app.plugins.panel().unwrap().rows.len(), 10);
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(activity(), json!([]));
+}
+
+#[test]
+fn recent_sync_activity_survives_a_failed_push_but_resets_on_restart() {
+    EDITION.set(Edition::V2);
+    let app = App::new("recent-sync-restart", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    app.access.fail_removes.store(true, Ordering::Relaxed);
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    let activity = || {
+        crate::plugin_api::Kept::read(Some(&app.root.join("plugins")), ID)
+            .storage.get("recent_activity").cloned().unwrap()
+    };
+    assert!(!activity().as_array().unwrap().is_empty(), "failed Push retains history");
+
+    let restarted = Plugins::with_store(app.root.join("plugins").to_string_lossy().into_owned());
+    restarted.use_folder_access(Arc::new(PlainFolderAccess), app.root.join("restart-work").to_string_lossy().into_owned());
+    restarted.use_path_access(Arc::new(PlainFolderAccess));
+    for line in app.plugins.kept_lines() {
+        let (key, value) = line.split_once(' ').unwrap();
+        restarted.read_kept(key.to_owned(), value.to_owned());
+    }
+    restarted.gallery_opened(Arc::clone(&app.store));
+    quiet(&restarted);
+    assert_eq!(activity(), json!([]), "a new session starts with no activity");
+    assert!(restarted.action_badged(&format!("{ID}.push_gallery")), "pending deletion survives restart");
+}
+
+#[test]
+fn deleting_a_stack_removes_its_artworks_but_preserves_unrelated_files() {
+    EDITION.set(Edition::V2);
+    let app = App::new("automatic-delete-stack", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    let other = app.artwork("Other", [4, 5, 6, 255]);
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    app.done();
+    assert_eq!(app.folder_packages().len(), 2);
+    std::fs::write(app.folder.join("Stack/readme.txt"), b"keep").unwrap();
+    assert!(app.store.delete(stack));
+    app.done();
+    assert!(app.folder_packages().is_empty());
+    assert_eq!(std::fs::read(app.folder.join("Stack/readme.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn disabling_folder_deletion_keeps_artworks_from_a_deleted_stack() {
+    EDITION.set(Edition::V2);
+    let app = App::new("folder-delete-stack-switch", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    let other = app.artwork("Other", [4, 5, 6, 255]);
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    app.done();
+    app.switch("delete_from_folder", false);
+    assert!(app.store.delete(stack));
+    app.done();
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(app.folder_packages(), BTreeSet::from(["Stack/Dragon.procraft".into(), "Stack/Other.procraft".into()]));
+    app.switch("delete_from_folder", true);
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(app.folder_packages().is_empty());
+    assert!(app.folder.join("Stack/Stack.json").is_file());
+}
+
+#[test]
+fn push_removes_an_unchanged_file_deleted_before_sync_was_notified() {
+    EDITION.set(Edition::V2);
+    let app = App::new("push-missed-delete", &["keep_artworks"]);
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&dragon);
+    assert!(app.store.delete(dragon.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.folder.join("Dragon.procraft").exists());
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(!app.folder.join("Dragon.procraft").exists());
+    assert!(app.told().iter().any(|message| message.contains("1 deleted")));
+}
+
+#[test]
+fn push_after_restart_retries_a_deletion_missed_while_sync_was_off() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-after-restart", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let artwork = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&artwork);
+    app.switch("keep_artworks", false);
+    assert!(app.store.delete(artwork.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.folder.join("Dragon.procraft").exists());
+    app.switch("keep_artworks", true);
+
+    let restarted = Plugins::with_store(app.root.join("plugins").to_string_lossy().into_owned());
+    restarted.use_folder_access(Arc::new(PlainFolderAccess), app.root.join("restart-work").to_string_lossy().into_owned());
+    restarted.use_path_access(Arc::new(PlainFolderAccess));
+    for line in app.plugins.kept_lines() {
+        let (key, value) = line.split_once(' ').unwrap();
+        restarted.read_kept(key.to_owned(), value.to_owned());
+    }
+    restarted.gallery_opened(Arc::clone(&app.store));
+    assert!(restarted.plugin_command_brought(&format!("{ID}:push")).is_some());
+    quiet(&restarted);
+    assert!(!app.folder.join("Dragon.procraft").exists());
+}
+
+#[test]
+fn deletion_keeps_a_synced_file_changed_on_another_device() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-conflict", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&dragon);
+    let path = app.folder.join("Dragon.procraft");
+    let original_time = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut newer = std::fs::read(&path).unwrap();
+    newer[0] ^= 1;
+    std::fs::write(&path, &newer).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(original_time).unwrap();
+    assert!(app.store.delete(dragon.to_string_lossy().into_owned()));
+    app.done();
+    assert_eq!(std::fs::read(path).unwrap(), newer);
+    assert!(app.told().iter().any(|message| message.contains("1 changed or unverified files kept")));
+}
+
+#[test]
+fn a_failed_automatic_delete_can_be_retried_by_push() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-retry", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&dragon);
+    app.access.fail_removes.store(true, Ordering::Relaxed);
+    assert!(app.store.delete(dragon.to_string_lossy().into_owned()));
+    app.done();
+    assert!(app.folder.join("Dragon.procraft").exists());
+    assert!(app.told().iter().any(|message| message.contains("1 failed")));
+    app.access.fail_removes.store(false, Ordering::Relaxed);
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(!app.folder.join("Dragon.procraft").exists());
+}
+
+#[test]
+fn push_does_not_delete_a_synced_file_for_an_unreadable_local_artwork() {
+    EDITION.set(Edition::V2);
+    let app = App::new("delete-unreadable", &["keep_artworks"]);
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&dragon);
+    std::fs::write(dragon.join("artwork.json"), b"{").unwrap();
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert!(app.folder.join("Dragon.procraft").exists());
 }
 
 #[test]
@@ -969,7 +2415,8 @@ fn nothing_in_the_folder_is_ever_taken_away() {
             app.video(&video, "Wyvern");
             app.store.delete(b.to_string_lossy().into_owned());
         }
-        let seen = app.access.seen.lock().unwrap().clone();
+        let mut seen: BTreeSet<String> = app.access.seen.lock().unwrap().iter().cloned().collect();
+        seen.remove("ProCraft.json");
         let there: BTreeSet<String> = app.folder_files().into_keys().collect();
         // a file of the app's renamed with its artwork is still there, under the name it took
         let renamed = app.access.renamed.lock().unwrap().clone();
@@ -1225,6 +2672,41 @@ fn version_2_s_saves_close_together_are_one_package_once_they_stop() {
     drop(running);
 }
 
+#[test]
+fn a_new_and_edited_open_artwork_is_pushed_by_its_actual_saves() {
+    use crate::tests::{pixel, sample, session};
+    EDITION.set(Edition::V2);
+    let Some(s) = session(96, 96) else { return };
+    let app = App::new("automatic-real-saves", &["keep_artworks"]);
+    app.folders().use_maker(Arc::new(SharePackages), AT_ONCE);
+    let dir = app.store.new_folder(None);
+    s.set_name("Automatic".to_owned());
+    s.use_plugins(Arc::clone(&app.plugins));
+    Arc::clone(&s).start_autosave(dir.clone());
+    s.save(dir.clone()).unwrap();
+    app.done();
+    assert_eq!(app.access.writes.load(Ordering::Relaxed), 1, "the initial save was pushed");
+    let first = app.folder_files()["Automatic.procraft"].clone();
+
+    s.stroke_begin(crate::PointerKind::Stylus, vec![sample(8.0, 8.0, 0.0)]);
+    s.stroke_add(vec![sample(80.0, 20.0, 16.0)]);
+    s.stroke_end(vec![]);
+    let _ = pixel(&s, 0, 0);
+    let started = Instant::now();
+    while app.access.writes.load(Ordering::Relaxed) < 2 && started.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.access.writes.load(Ordering::Relaxed), 2, "the autosave was pushed while open");
+    app.done();
+    let share = app.root.join("automatic-share.procraft");
+    let path = Path::new(&dir);
+    s.export_package(share.to_string_lossy().into_owned(), seed_of(path), time_lapse_of(path)).unwrap();
+    let updated = &app.folder_files()["Automatic.procraft"];
+    assert_ne!(updated, &first, "the package contains the edit");
+    assert_eq!(updated, &std::fs::read(share).unwrap(), "the package matches the open artwork");
+    s.stop_autosave();
+}
+
 /// An artwork busy each time its package is asked for (a stroke under way) is asked again before
 /// long, and written once it can be.
 #[test]
@@ -1371,6 +2853,166 @@ fn opened_and_left(app: &App, dir: &Path) {
     s.stop_autosave();
     s.save(at).unwrap();
     app.done();
+}
+
+#[test]
+fn gallery_stack_and_moves_sync_only_the_affected_artworks() {
+    EDITION.set(Edition::V2);
+    let app = App::new("automatic-stack-moves", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    let other = app.artwork("Other", [3, 3, 3, 255]);
+    let third = app.artwork("Third", [4, 4, 4, 255]);
+    for artwork in [&dragon, &other, &third] {
+        app.saved(artwork);
+    }
+    let untouched = app.artwork("Not pushed", [5, 5, 5, 255]);
+    let stack = app.store.stack_picked(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    app.done();
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from(["Stack/Dragon.procraft".into(), "Stack/Other.procraft".into(), "Third.procraft".into()])
+    );
+    assert!(untouched.exists());
+
+    let dragon = app.gallery().into_iter().find(|(name, _)| name == "Dragon").unwrap().1;
+    app.store.move_entry(dragon.to_string_lossy().into_owned(), 0, Some(app.store.root()));
+    app.store.put_onto(third.to_string_lossy().into_owned(), stack.clone());
+    app.done();
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from(["Dragon.procraft".into(), "Stack/Other.procraft".into(), "Stack/Third.procraft".into()])
+    );
+
+    let fourth = app.artwork("Fourth", [6, 6, 6, 255]);
+    let dragon = app.gallery().into_iter().find(|(name, _)| name == "Dragon").unwrap().1;
+    app.store.put_onto(fourth.to_string_lossy().into_owned(), dragon.to_string_lossy().into_owned());
+    app.done();
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from([
+            "Stack 2/Dragon.procraft".into(),
+            "Stack 2/Fourth.procraft".into(),
+            "Stack/Other.procraft".into(),
+            "Stack/Third.procraft".into(),
+        ]),
+        "renames: {:?}, notices: {:?}", app.access.renamed.lock().unwrap(), app.told()
+    );
+}
+
+#[test]
+fn duplicating_an_artwork_automatically_keeps_the_copy() {
+    EDITION.set(Edition::V2);
+    let app = App::new("automatic-duplicate", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.saved(&dragon);
+    let _untouched = app.artwork("Not pushed", [3, 3, 3, 255]);
+    let copy = app.store.duplicate(dragon.to_string_lossy().into_owned());
+    app.done();
+    assert!(Path::new(&copy).exists());
+    assert_eq!(app.folder_packages(), BTreeSet::from(["Dragon.procraft".into(), "Dragon_2.procraft".into()]));
+}
+
+#[test]
+fn an_empty_stack_is_kept_and_renamed_without_pushing_other_artworks() {
+    EDITION.set(Edition::V2);
+    let mut app = App::new("automatic-empty-stack", &["keep_artworks"]);
+    app.store = ArtworkStore::open_keeping_empty_stacks(app.store.root());
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let untouched = app.artwork("Not pushed", [3, 3, 3, 255]);
+    let stack = app.store.stack(Vec::new());
+    app.done();
+    assert!(app.folder.join("Stack/Stack.json").is_file());
+    assert!(Path::new(&stack).exists());
+    assert!(untouched.exists());
+    assert!(app.folder_packages().is_empty());
+    app.store.rename_stack(stack, "Fables".into());
+    app.done();
+    assert!(app.folder.join("Fables/Stack.json").is_file());
+    assert!(!app.folder.join("Stack").exists());
+    assert!(app.folder_packages().is_empty());
+}
+
+#[test]
+fn combining_stacks_automatically_moves_only_the_selected_artworks() {
+    EDITION.set(Edition::V2);
+    let app = App::new("automatic-merge-stacks", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    let other = app.artwork("Other", [3, 3, 3, 255]);
+    let first = app.store.stack(vec![dragon.to_string_lossy().into_owned()]);
+    app.done();
+    let second = app.store.stack(vec![other.to_string_lossy().into_owned()]);
+    app.done();
+    let _untouched = app.artwork("Not pushed", [4, 4, 4, 255]);
+    let into = app.store.stack_picked(vec![first.clone(), second.clone()]);
+    app.done();
+    let folder = if into == first { "Stack" } else { "Stack 2" };
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from([format!("{folder}/Dragon.procraft"), format!("{folder}/Other.procraft")])
+    );
+}
+
+#[test]
+fn an_automatic_move_failure_is_reported() {
+    EDITION.set(Edition::V2);
+    let app = App::new("automatic-move-failure", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.saved(&dragon);
+    app.access.fail_renames.store(true, Ordering::Relaxed);
+    app.store.stack(vec![dragon.to_string_lossy().into_owned()]);
+    app.done();
+    assert_eq!(app.folder_packages(), BTreeSet::from(["Dragon.procraft".into()]));
+    assert!(app.told().iter().any(|message| message.contains("couldn't be pushed")));
+    app.access.fail_renames.store(false, Ordering::Relaxed);
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(app.folder_packages(), BTreeSet::from(["Stack/Dragon.procraft".into()]));
+}
+
+#[test]
+fn renaming_in_the_gallery_automatically_keeps_the_folder_in_sync() {
+    on_both(|_| {
+        let app = App::new("rename-automatically", &["keep_artworks"]);
+        app.plugins.gallery_opened(Arc::clone(&app.store));
+        let dragon = app.artwork("Dragon", [5, 6, 7, 255]);
+        app.saved(&dragon);
+        app.store.rename(dragon.to_string_lossy().into_owned(), "Wyvern".into());
+        app.done();
+        let files = app.folder_files();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+        assert_eq!(package_says(&files["Wyvern.procraft"]).0, "Wyvern");
+        let writes = app.access.writes.load(Ordering::Relaxed);
+        app.store.rename(dragon.to_string_lossy().into_owned(), "Wyvern".into());
+        app.done();
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), writes);
+        app.switch("keep_artworks", false);
+        app.store.rename(dragon.to_string_lossy().into_owned(), "Local only".into());
+        app.done();
+        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+    });
+}
+
+#[test]
+fn renaming_a_stack_automatically_renames_its_folder() {
+    EDITION.set(Edition::V2);
+    let app = App::new("rename-stack-automatically", &["keep_artworks"]);
+    app.plugins.gallery_opened(Arc::clone(&app.store));
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    let other = app.artwork("Other", [3, 3, 3, 255]);
+    let stack = app.store.stack(vec![dragon.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()]);
+    for (_, artwork) in app.gallery() {
+        app.saved(&artwork);
+    }
+    app.store.rename_stack(stack, "Fables".into());
+    app.done();
+    assert_eq!(
+        app.folder_packages(),
+        BTreeSet::from(["Fables/Dragon.procraft".into(), "Fables/Other.procraft".into()])
+    );
 }
 
 #[test]
@@ -1584,4 +3226,338 @@ fn two_devices_sharing_a_folder_keep_one_file_through_edits_on_each_and_a_rename
         );
         drop(b);
     });
+}
+
+/// A Pull asked once holds back what it would replace of the gallery's, and says of it; asked
+/// again, it goes ahead, in the gallery copy's place. What would come beside, or as a new
+/// document, it does at once: nothing of the gallery's is touched.
+#[test]
+fn a_pull_holds_back_what_it_would_replace_and_a_pull_again_goes_ahead() {
+    EDITION.set(Edition::V2);
+    let pull = |app: &App| {
+        assert!(app.plugins.plugin_command_brought(&format!("{ID}:pull")).is_some());
+        app.done();
+    };
+    let app = App::new("pull-holds", &["keep_artworks", "bring_in"]);
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.saved(&dragon);
+
+    // newer there, the same here: a Pull says of it and holds
+    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [40, 50, 60, 255]));
+    pull(&app);
+    let told = app.told().join(" ");
+    assert!(told.contains("Pull would replace: Dragon"), "{told}");
+    assert_eq!(artwork_colour(&dragon), [2, 2, 2, 255], "the gallery's kept as it was");
+    assert_eq!(app.gallery().len(), 1, "nothing beside it either");
+    assert_eq!(
+        package_says(&app.folder_files()["Dragon.procraft"]).1,
+        [40, 50, 60, 255],
+        "the folder's left as it was"
+    );
+
+    // asked again: it goes ahead, in the gallery copy's place
+    pull(&app);
+    let now = app.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
+    assert_ne!(now, dragon, "in its place");
+    assert!(!dragon.exists());
+    assert_eq!(artwork_colour(&now), [40, 50, 60, 255]);
+    assert_eq!(app.gallery().len(), 1, "no second Dragon");
+
+    // nothing held any more: a Pull again reports that nothing changed
+    pull(&app);
+    assert_eq!(app.told(), ["Pull: 0 added, 0 updated, 0 copies, 0 failed."]);
+    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert_eq!(brought, FolderBroughtIn::default());
+    assert_eq!(app.told(), Vec::<String>::new());
+
+    // the folder picked again: what was held goes with it (the picking), and a Pull holds again
+    app.save_over(&now, "Dragon", [7, 7, 7, 255]);
+    app.saved(&now);
+    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [70, 80, 90, 255]));
+    assert!(app.plugins.set_folder(
+        format!("{ID}.folder"),
+        app.folder.to_string_lossy().into_owned(),
+        "Synced".to_owned()
+    ));
+    app.done();
+    pull(&app);
+    let told = app.told().join(" ");
+    assert!(told.contains("Pull would replace: Dragon"), "{told}");
+    assert_eq!(artwork_colour(&now), [7, 7, 7, 255], "still nothing written over");
+
+    // an automatic look must not bypass the pending confirmation
+    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+    assert_eq!((brought.added, brought.updated, brought.copies), (0, 0, 0));
+    assert_eq!(artwork_colour(&now), [7, 7, 7, 255]);
+    pull(&app);
+    let now = app.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
+    assert_eq!(artwork_colour(&now), [70, 80, 90, 255]);
+    assert_eq!(app.gallery().len(), 1);
+    assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Dragon.procraft"]);
+}
+
+#[test]
+fn a_pull_confirms_only_the_exact_replacements_previously_shown() {
+    EDITION.set(Edition::V2);
+    let app = App::new("pull-changed-confirmation", &["keep_artworks", "bring_in"]);
+    let dragon = app.artwork("Dragon", [1, 2, 3, 255]);
+    let lion = app.artwork("Lion", [4, 5, 6, 255]);
+    app.saved(&dragon);
+    app.saved(&lion);
+    let pull = || {
+        assert!(app.plugins.plugin_command_brought(&format!("{ID}:pull")).is_some());
+        app.done();
+    };
+
+    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [10, 20, 30, 255]));
+    pull();
+    assert_eq!(artwork_colour(&dragon), [1, 2, 3, 255]);
+
+    // An unreachable folder must not discard the pending confirmation.
+    app.access.unreachable.store(true, Ordering::Relaxed);
+    pull();
+    app.access.unreachable.store(false, Ordering::Relaxed);
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).updated, 0);
+    assert_eq!(artwork_colour(&dragon), [1, 2, 3, 255]);
+
+    // A changed file and a newly changed artwork were not part of the confirmation.
+    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [11, 21, 31, 255]));
+    app.written_elsewhere("Lion.procraft", &package_bytes("Lion", [40, 50, 60, 255]));
+    pull();
+    assert_eq!(artwork_colour(&dragon), [1, 2, 3, 255]);
+    assert_eq!(artwork_colour(&lion), [4, 5, 6, 255]);
+    let notice = app.told().join(" ");
+    assert!(notice.contains("Dragon") && notice.contains("Lion"), "{notice}");
+
+    pull();
+    let gallery = app.gallery();
+    let colour = |name| artwork_colour(&gallery.iter().find(|(n, _)| n == name).unwrap().1);
+    assert_eq!(colour("Dragon"), [11, 21, 31, 255]);
+    assert_eq!(colour("Lion"), [40, 50, 60, 255]);
+}
+
+/// A Pull brings what would come beside the gallery's (it changed on both sides), or as a new
+/// document, without asking: nothing of the gallery's is touched by either.
+#[test]
+fn a_pull_brings_what_would_be_a_copy_without_asking() {
+    EDITION.set(Edition::V2);
+    let app = App::new("pull-beside", &["keep_artworks", "bring_in"]);
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.saved(&dragon);
+    // changed here (saved, its package not written yet) and there: a copy, no asking
+    app.switch("keep_artworks", false);
+    app.save_over(&dragon, "Dragon", [11, 12, 13, 255]);
+    app.saved(&dragon);
+    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [70, 80, 90, 255]));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:pull")).is_some());
+    app.done();
+    assert_eq!(app.told(), ["Pull: 0 added, 0 updated, 1 copies, 0 failed."]);
+    assert_eq!(artwork_colour(&dragon), [11, 12, 13, 255]);
+    let copy = app.gallery().into_iter().find(|(n, _)| n == "Dragon (from folder)").unwrap().1;
+    assert_eq!(artwork_colour(&copy), [70, 80, 90, 255]);
+    assert_eq!(app.gallery().len(), 2);
+
+    // one the gallery never had: in as a new document, no asking
+    app.written_elsewhere("Found.procraft", &package_bytes("Found", [9, 8, 7, 255]));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:pull")).is_some());
+    app.done();
+    assert_eq!(app.told(), ["Pull: 1 added, 0 updated, 0 copies, 0 failed."]);
+    assert_eq!(app.gallery().len(), 3);
+}
+
+#[test]
+fn gallery_push_does_not_run_pull() {
+    EDITION.set(Edition::V2);
+    let app = App::new("push-not-pull", &["keep_artworks", "bring_in"]);
+    app.done();
+    app.written_elsewhere("Found.procraft", &package_bytes("Found", [9, 8, 7, 255]));
+    let actions = app.plugins.actions_in(crate::PluginPlace::Gallery);
+    let push = actions.iter().find(|action| action.label == "Push").unwrap();
+    let pull = actions.iter().find(|action| action.label == "Pull").unwrap();
+    assert!(app.plugins.gallery_action_brought(&push.key).is_some());
+    app.done();
+    assert!(app.gallery().is_empty(), "Push must not import files");
+    let notice = app.plugins.take_plugin_notice().expect("Push reports its result");
+    assert!(notice.starts_with("Push:"), "{notice}");
+    assert!(app.plugins.gallery_action_brought(&pull.key).is_some());
+    app.done();
+    assert_eq!(app.gallery().len(), 1, "Pull imports the waiting file");
+}
+
+#[test]
+fn gallery_pull_reports_imports_no_changes_and_folder_failure() {
+    EDITION.set(Edition::V2);
+    let app = App::new("pull-feedback", &["bring_in"]);
+    app.written_elsewhere("Found.procraft", &package_bytes("Found", [9, 8, 7, 255]));
+    let pull = app
+        .plugins
+        .actions_in(crate::PluginPlace::Gallery)
+        .into_iter()
+        .find(|action| action.label == "Pull")
+        .expect("Pull is offered in the gallery");
+    let run = || {
+        assert!(app.plugins.gallery_action_brought(&pull.key).is_some());
+        app.done();
+        app.plugins.take_plugin_notice().expect("Pull reports its result")
+    };
+    assert_eq!(run(), "Pull: 1 added, 0 updated, 0 copies, 0 failed.");
+    assert_eq!(run(), "Pull: 0 added, 0 updated, 0 copies, 0 failed.");
+    app.access.unreachable.store(true, Ordering::Relaxed);
+    assert_eq!(run(), "Pull failed: the storage folder couldn't be read.");
+}
+
+#[test]
+fn pull_confirmation_is_shown_for_an_artwork_with_an_invisible_character_in_its_name() {
+    EDITION.set(Edition::V2);
+    let app = App::new("pull-unusual-name", &["keep_artworks", "bring_in"]);
+    let name = "Dragon\u{200b}Drawing";
+    let artwork = app.artwork(name, [2, 2, 2, 255]);
+    app.saved(&artwork);
+    let file = app.folder_packages().into_iter().next().unwrap();
+    app.written_elsewhere(&file, &package_bytes(name, [40, 50, 60, 255]));
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:pull")).is_some());
+    app.done();
+    let notice = app.plugins.take_plugin_notice().expect("confirmation is visible");
+    assert!(notice.contains("Pull again to confirm"), "{notice}");
+    assert_eq!(artwork_colour(&artwork), [2, 2, 2, 255]);
+}
+
+/// Push asked: what the gallery has that the folder hasn't is kept there now, once — a Push again
+/// writes nothing (what is there as it was isn't written again).
+#[test]
+fn a_push_keeps_the_gallerys_in_the_folder_now_and_a_push_again_writes_nothing() {
+    EDITION.set(Edition::V2);
+    let app = App::new("push", &[]);
+    let dir = app.artwork("Pushed", [1, 2, 3, 255]);
+    app.saved(&dir);
+    assert!(app.folder_files().is_empty(), "no keeping yet: the feature is off");
+
+    // the plugin on, the feature on, and Push asked: the gallery's kept in the folder now
+    assert!(app.plugins.set_on(ID.to_owned(), true));
+    app.done();
+    app.switch("keep_artworks", true);
+    let push = app
+        .plugins
+        .actions_in(crate::PluginPlace::Gallery)
+        .into_iter()
+        .find(|action| action.label == "Push")
+        .expect("Push is offered in the gallery");
+    assert!(app.plugins.gallery_action_brought(&push.key).is_some());
+    app.done();
+    assert_eq!(
+        app.plugins.take_plugin_notice().as_deref(),
+        Some("Push: 1 written or moved; 0 unchanged or newer in folder; 0 busy (retrying); 0 failed.")
+    );
+    let files = app.folder_files();
+    assert_eq!(files.keys().collect::<Vec<_>>(), ["Pushed.procraft"]);
+    assert_eq!(package_says(files.get("Pushed.procraft").unwrap()).0, "Pushed");
+    let as_pushed = files.get("Pushed.procraft").unwrap().clone();
+    let writes = app.access.writes.load(Ordering::Relaxed);
+
+    // a Push again: nothing written (what is there as it was isn't written again)
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(
+        app.plugins.take_plugin_notice().as_deref(),
+        Some("Push: 0 written or moved; 1 unchanged or newer in folder; 0 busy (retrying); 0 failed.")
+    );
+    assert_eq!(app.access.writes.load(Ordering::Relaxed), writes, "nothing written again");
+    assert_eq!(app.gallery().len(), 1);
+
+    // saved anew (its keep writes it) and Push asked: the new picture where its own is, only it,
+    // and nothing written again for it
+    app.save_over(&dir, "Pushed", [4, 5, 6, 255]);
+    app.saved(&dir);
+    let writes = app.access.writes.load(Ordering::Relaxed);
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(app.access.writes.load(Ordering::Relaxed), writes, "as it was: not written again");
+    let files = app.folder_files();
+    assert_eq!(files.keys().collect::<Vec<_>>(), ["Pushed.procraft"]);
+    assert_ne!(files.get("Pushed.procraft").unwrap(), &as_pushed, "the new picture there");
+}
+
+#[test]
+fn a_push_retries_a_busy_artwork_even_without_a_pending_save() {
+    EDITION.set(Edition::V2);
+    let app = App::new("push-busy", &["keep_artworks"]);
+    app.artwork("Busy", [4, 5, 6, 255]);
+    app.cpu.busy.store(3, Ordering::Relaxed);
+
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:push")).is_some());
+    app.done();
+    assert_eq!(
+        app.plugins.take_plugin_notice().as_deref(),
+        Some("Push: 0 written or moved; 0 unchanged or newer in folder; 1 busy (retrying); 0 failed.")
+    );
+    assert_eq!(package_says(&app.folder_files()["Busy.procraft"]).0, "Busy");
+    assert_eq!(app.cpu.made.load(Ordering::Relaxed), 1);
+    assert_eq!(app.cpu.busy.load(Ordering::Relaxed), 0);
+}
+
+/// The app tells the plugin it started (as the plugin asks for it): the folder looked at once, as
+/// a Pull is — what changed there comes in (and what would be replaced held for a Pull again).
+#[test]
+fn the_app_tells_the_plugin_it_started_and_the_folder_is_looked_at() {
+    EDITION.set(Edition::V2);
+    let app = App::bare("start-pull");
+    app.written_elsewhere("From the phone.procraft", &package_bytes("From the phone", [0, 128, 255, 255]));
+
+    // the plugin on and the feature on: it starts, is told the app started (as it asks for it),
+    // and looks
+    assert!(app.plugins.set_on(ID.to_owned(), true));
+    app.switch("bring_in", true);
+    let gallery = app.gallery();
+    assert_eq!(gallery.len(), 1);
+    assert_eq!(gallery[0].0, "From the phone");
+    assert_eq!(artwork_colour(&gallery[0].1), [0, 128, 255, 255]);
+    // looked at once: nothing twice
+    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+
+    // and what it would replace it holds, as a Pull does
+    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+    app.switch("keep_artworks", true);
+    app.saved(&dragon);
+    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [40, 50, 60, 255]));
+    assert!(app.plugins.set_folder(
+        format!("{ID}.folder"),
+        app.folder.to_string_lossy().into_owned(),
+        "Synced".to_owned()
+    ));
+    app.done();
+    assert!(app.plugins.plugin_command_brought(&format!("{ID}:pull")).is_some());
+    app.done();
+    let told = app.told().join(" ");
+    assert!(told.contains("Pull would replace: Dragon"), "{told}");
+    assert_eq!(artwork_colour(&dragon), [2, 2, 2, 255], "nothing written over as it starts");
+}
+
+#[test]
+fn a_fresh_plugin_manager_pulls_as_the_gallery_first_opens() {
+    EDITION.set(Edition::V2);
+    let app = App::new("restart-pull", &["bring_in"]);
+    app.written_elsewhere("From another device.procraft", &package_bytes("From another device", [3, 7, 9, 255]));
+
+    let restarted = Plugins::with_store(app.root.join("plugins").to_string_lossy().into_owned());
+    restarted.use_folder_access(
+        Arc::new(PlainFolderAccess),
+        app.root.join("restart-work").to_string_lossy().into_owned(),
+    );
+    restarted.use_path_access(Arc::new(PlainFolderAccess));
+    for line in app.plugins.kept_lines() {
+        let (key, value) = line.split_once(' ').unwrap();
+        restarted.read_kept(key.to_owned(), value.to_owned());
+    }
+    let brought = restarted.gallery_opened(Arc::clone(&app.store));
+    assert_eq!(
+        brought.added,
+        1,
+        "plugins: {:?}; safe mode: {:?}; notices: {:?}",
+        restarted.plugins(),
+        restarted.safe_mode_offer(),
+        restarted.hooks().take_said()
+    );
+    let gallery = app.gallery();
+    assert_eq!(gallery.len(), 1);
+    assert_eq!(artwork_colour(&gallery[0].1), [3, 7, 9, 255]);
 }

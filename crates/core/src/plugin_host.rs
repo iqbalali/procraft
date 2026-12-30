@@ -93,6 +93,10 @@ pub(crate) const TOLD: &[PluginEvent] = &[
     PluginEvent::SelectionChange,
     PluginEvent::BrushChange,
     PluginEvent::ViewChange,
+    PluginEvent::AppStart,
+    PluginEvent::GalleryStackChange,
+    PluginEvent::GalleryDelete,
+    PluginEvent::GalleryShown,
 ];
 
 /// A command a plugin added (`commands.register`): run by name, `<plugin id>:<name>`.
@@ -205,6 +209,7 @@ impl WebState {
 pub(crate) struct Registry {
     pub commands: Vec<OwnCommand>,
     pub menu_items: Vec<MenuItem>,
+    pub badged_actions: std::collections::BTreeSet<String>,
     /// Its settings (`ui.settings`), shown on its card: their keys are `<plugin id>.<key>`.
     pub settings: Vec<PluginControl>,
     pub panel: Option<ShownPanel>,

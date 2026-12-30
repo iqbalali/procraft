@@ -2,7 +2,7 @@ import Foundation
 
 /// The folders picked with the system's document picker for plugins' folders, each kept as a
 /// bookmark (its text the bookmark's bytes in base64), as the core reaches them: their files listed,
-/// a file written in whole, renamed, or read out whole. Nothing here takes a file of the person's away;
+/// a file written in whole, renamed, read out whole, or removed when its expected stamp matches;
 /// what goes where is the core's (crates/core folders.rs). A folder whose bookmark no longer
 /// resolves, or that the app may no longer reach, is unreachable.
 final class SystemFolders: FolderAccess, @unchecked Sendable {
@@ -115,6 +115,7 @@ final class SystemFolders: FolderAccess, @unchecked Sendable {
             if names.contains(where: { $0 != from && $0.caseInsensitiveCompare(to) == .orderedSame }) {
                 throw FolderError.Failed(reason: tr("{0} is there already", to))
             }
+
             var failure: Error?
             var coordinated: NSError?
             NSFileCoordinator().coordinate(writingItemAt: source, options: .forMoving, writingItemAt: target, options: [], error: &coordinated) { old, new in
@@ -133,10 +134,34 @@ final class SystemFolders: FolderAccess, @unchecked Sendable {
         }
     }
 
+    func remove(location: String, name: String, size: UInt64, modifiedMs: Int64) throws {
+        guard Self.plainName(name) else { throw FolderError.Failed(reason: tr("{0} isn't a file's name", name)) }
+        try reaching(location) { folder in
+            let target = folder.appendingPathComponent(name)
+            var failure: Error?
+            var coordinated: NSError?
+            NSFileCoordinator().coordinate(writingItemAt: target, options: .forDeleting, error: &coordinated) { url in
+                do {
+                    let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
+                    guard values.isRegularFile == true, values.isSymbolicLink != true,
+                          let entry = Self.entry(url, values: values), entry.size == size, entry.modifiedMs == modifiedMs else {
+                        throw FolderError.Failed(reason: tr("{0} changed or isn't a file", name))
+                    }
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    failure = error
+                }
+            }
+            if let failed = coordinated ?? failure {
+                throw FolderError.Failed(reason: failed.localizedDescription)
+            }
+        }
+    }
+
     private static func entry(_ url: URL, values: URLResourceValues?) -> FolderEntry? {
         guard let values else { return nil }
         let modified = values.contentModificationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
-        return FolderEntry(name: url.lastPathComponent, size: UInt64(max(values.fileSize ?? 0, 0)), modifiedMs: modified)
+        return FolderEntry(name: url.lastPathComponent, size: UInt64(max(values.fileSize ?? 0, 0)), modifiedMs: modified, folder: false)
     }
 
     /// `work` on the folder kept as `location`, while the app may reach it.

@@ -6,8 +6,8 @@
 //!
 //! - [`FolderAccess`]: the app's way into a folder at a `location` its picker gave (a document
 //!   tree's address on Android, a bookmark on the iPad, a path on the desktop): its files listed, a
-//!   file written whole, read out whole, renamed. Nothing takes a file away. [`PlainFolderAccess`]
-//!   is the desktop's (and the tests').
+//!   file written whole, read out whole, renamed, or removed if its stamp matches.
+//!   [`PlainFolderAccess`] is the desktop's (and the tests').
 //! - [`Grants`]: each plugin's folders, kept in `<plugins>/<id>/folders.json`, written whole, and
 //!   where each folder's notes are kept (`files.note`: what the plugin keeps of that folder, which
 //!   goes when another folder takes its place).
@@ -22,12 +22,13 @@ use serde_json::{Value, json};
 use crate::app::{Answer, ApiError, PluginPlatform, Storage};
 
 /// A file in a folder: its name, size in bytes, and when it was last changed (milliseconds since
-/// 1970).
+/// 1970); one of the folder's own folders told with `folder`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderEntry {
     pub name: String,
     pub size: u64,
     pub modified_ms: i64,
+    pub folder: bool,
 }
 
 /// Why the app's way into a folder couldn't do something.
@@ -51,17 +52,33 @@ impl FolderError {
 }
 
 /// The app's way into the folders picked for plugins, each at a `location` its folder picker gave:
-/// only what the system's folders need, and nothing that takes a file away.
+/// only what the system's folders need.
 pub trait FolderAccess: Send + Sync {
-    /// The files directly in the folder, its folders and hidden files left out.
+    /// The files directly in the folder, its folders among them (told by `folder`), hidden files
+    /// left out.
     fn list(&self, location: &str) -> Result<Vec<FolderEntry>, FolderError>;
     /// The local file `from` written into the folder as `name`, whole: beside it first and put in
-    /// its place only once all of it is there. The file as it is now.
+    /// its place only once all of it is there. `name` may be a path within the folder
+    /// (`Stack/file.ext`), its folders made. The file as it is now.
     fn write_whole(&self, location: &str, name: &str, from: &Path) -> Result<FolderEntry, FolderError>;
-    /// The folder's file `name` copied whole to the local file `to`.
+    /// The folder's file `name` copied whole to the local file `to`; `name` may be a path within
+    /// the folder.
     fn read_whole(&self, location: &str, name: &str, to: &Path) -> Result<(), FolderError>;
     /// The folder's file `from` named `to`, never over a file there: the file as it is now.
+    /// `from` and `to` may be paths within the folder (`Stack/file.ext`), a folder made for one
+    /// that hasn't it yet.
     fn rename(&self, location: &str, from: &str, to: &str) -> Result<FolderEntry, FolderError>;
+    /// Remove a file only if its size and modification time still match.
+    fn remove(&self, location: &str, name: &str, size: u64, modified_ms: i64) -> Result<(), FolderError> {
+        let _ = (location, name, size, modified_ms);
+        Err(FolderError::Failed("files can't be removed from this folder".to_owned()))
+    }
+    /// The files directly in the folder's own folder `path`, its folders among them (told by
+    /// `folder`), hidden files left out. Failed where the app can't (yet).
+    fn list_at(&self, location: &str, path: &str) -> Result<Vec<FolderEntry>, FolderError> {
+        let _ = (location, path);
+        Err(FolderError::Failed("folders can't be listed inside yet".to_owned()))
+    }
 }
 
 /// Whether `name` is one file's name in a folder: nothing that reaches out of it, nor hidden.
@@ -71,6 +88,12 @@ pub fn plain_name(name: &str) -> bool {
         && !name.starts_with('.')
         && !name.contains(['/', '\\', ':', '\0'])
         && !name.chars().any(char::is_control)
+}
+
+/// Whether `path` is names with `/` between them, each one file's name ([`plain_name`]): a file in
+/// a folder of the folder's.
+pub fn sub_path(path: &str) -> bool {
+    !path.is_empty() && path.split('/').all(plain_name)
 }
 
 /// A folder's files as plain files on the device: the desktop's way into a folder, and the tests'.
@@ -84,6 +107,7 @@ impl PlainFolderAccess {
             name: path.file_name()?.to_string_lossy().into_owned(),
             size: meta.len(),
             modified_ms: i64::try_from(modified.as_millis()).unwrap_or(i64::MAX),
+            folder: path.is_dir(),
         })
     }
 
@@ -104,7 +128,11 @@ impl PlainFolderAccess {
     }
 
     fn named(name: &str) -> Result<(), FolderError> {
-        if plain_name(name) { Ok(()) } else { Err(FolderError::Failed(format!("{name} isn't a file's name"))) }
+        if sub_path(name) {
+            Ok(())
+        } else {
+            Err(FolderError::Failed(format!("{name} isn't a file's name in the folder")))
+        }
     }
 }
 
@@ -115,7 +143,7 @@ impl FolderAccess for PlainFolderAccess {
         let mut listed: Vec<FolderEntry> = entries
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.is_file() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
             .filter_map(|p| Self::entry(&p))
             .collect();
         listed.sort_by(|a, b| a.name.cmp(&b.name));
@@ -126,6 +154,10 @@ impl FolderAccess for PlainFolderAccess {
         let folder = Self::folder(location)?;
         Self::named(name)?;
         let to = folder.join(name);
+        // (a path within the folder: its folders made)
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| FolderError::Failed(e.to_string()))?;
+        }
         Self::copy_whole(from, &to)?;
         Self::entry(&to).ok_or_else(|| FolderError::Failed(format!("{name} wasn't written")))
     }
@@ -141,21 +173,60 @@ impl FolderAccess for PlainFolderAccess {
         Self::named(from)?;
         Self::named(to)?;
         let old = folder.join(from);
-        if !old.is_file() {
+        // a file or one of the folder's own folders (a stack's, renamed with its stack)
+        if !old.is_file() && !old.is_dir() {
             return Err(FolderError::Failed(format!("{from} isn't there")));
         }
+        let new = folder.join(to);
+        // (a path within the folder: its folders made)
+        if let Some(parent) = new.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| FolderError::Failed(e.to_string()))?;
+        }
         // never over a file there (names alike but for case are one, as most folders take them)
-        let entries = std::fs::read_dir(&folder).map_err(|e| FolderError::Unreachable(e.to_string()))?;
+        let at = new.parent().unwrap_or(&folder).to_path_buf();
+        let leaf = new.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let entries = std::fs::read_dir(&at).map_err(|e| FolderError::Unreachable(e.to_string()))?;
         let taken = entries.filter_map(Result::ok).any(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name != from && name.eq_ignore_ascii_case(to)
+            e.path() != old && name.eq_ignore_ascii_case(&leaf)
         });
         if taken {
             return Err(FolderError::Failed(format!("{to} is there already")));
         }
-        let new = folder.join(to);
         std::fs::rename(&old, &new).map_err(|e| FolderError::Failed(e.to_string()))?;
         Self::entry(&new).ok_or_else(|| FolderError::Failed(format!("{to} wasn't found once renamed")))
+    }
+
+    fn list_at(&self, location: &str, path: &str) -> Result<Vec<FolderEntry>, FolderError> {
+        Self::named(path)?;
+        let folder = Self::folder(location)?.join(path);
+        let entries = std::fs::read_dir(&folder).map_err(|e| FolderError::Unreachable(e.to_string()))?;
+        let mut listed: Vec<FolderEntry> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+            .filter_map(|p| Self::entry(&p))
+            .collect();
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(listed)
+    }
+
+    fn remove(&self, location: &str, name: &str, size: u64, modified_ms: i64) -> Result<(), FolderError> {
+        let folder = Self::folder(location)?;
+        Self::named(name)?;
+        let path = folder.join(name);
+        let parent = path.parent().ok_or_else(|| FolderError::Failed("no parent folder".into()))?;
+        let root = folder.canonicalize().map_err(|e| FolderError::Failed(e.to_string()))?;
+        let parent = parent.canonicalize().map_err(|e| FolderError::Failed(e.to_string()))?;
+        if !parent.starts_with(&root) {
+            return Err(FolderError::Failed("the file is outside the folder".into()));
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| FolderError::Failed(e.to_string()))?;
+        let entry = Self::entry(&path).ok_or_else(|| FolderError::Failed(format!("{name} isn't there")))?;
+        if !meta.file_type().is_file() || entry.size != size || entry.modified_ms != modified_ms {
+            return Err(FolderError::Failed(format!("{name} changed or isn't a file")));
+        }
+        std::fs::remove_file(path).map_err(|e| FolderError::Failed(e.to_string()))
     }
 }
 
@@ -307,15 +378,19 @@ fn base64_of(args: &Value) -> Result<Vec<u8>, ApiError> {
 
 fn named<'v>(args: &'v Value, key: &str) -> Result<&'v str, ApiError> {
     let name = args.get(key).and_then(Value::as_str).ok_or_else(|| ApiError::bad(format!("`{key}` is missing")))?;
-    if plain_name(name) {
-        Ok(name)
-    } else {
-        Err(ApiError::bad(format!("`{name}` isn't one file's name in the folder")))
+    if sub_path(name) { Ok(name) } else { Err(ApiError::bad(format!("`{name}` isn't a file's name in the folder"))) }
+}
+
+fn opt_text<'v>(args: &'v Value, key: &str) -> Result<Option<&'v str>, ApiError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(ApiError::bad(format!("`{key}` is text"))),
     }
 }
 
 fn entry_json(e: &FolderEntry) -> Value {
-    json!({ "name": e.name, "size": e.size, "modified": e.modified_ms })
+    json!({ "name": e.name, "size": e.size, "modified": e.modified_ms, "folder": e.folder })
 }
 
 /// A file on its way, in the plugin's scratch folder, gone when dropped.
@@ -373,11 +448,11 @@ impl<'a> Place<'a> {
         }
     }
 
-    /// The file's name, by which its kind is told.
+    /// The file's name, by which its kind is told (a path's last part).
     pub fn name(&self) -> String {
         match self {
             Place::Own(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            Place::Folder { name, .. } => (*name).to_owned(),
+            Place::Folder { name, .. } => name.rsplit('/').next().unwrap_or_default().to_owned(),
         }
     }
 
@@ -389,14 +464,13 @@ impl<'a> Place<'a> {
             Place::Own(_) => Err(ApiError::not_found("no such file")),
             Place::Folder { location, name, access } => {
                 let file = passing(scratch)?;
-                access.read_whole(location, name, &file.0).map_err(|e| match e {
-                    FolderError::Failed(_)
-                        if !access.list(location).is_ok_and(|l| l.iter().any(|e| e.name == *name)) =>
-                    {
+                let there = |e: FolderError| match e {
+                    FolderError::Failed(_) if !Place::listed(*access, location, name) => {
                         ApiError::not_found(format!("no file `{name}` there"))
                     }
                     e => e.to_api(),
-                })?;
+                };
+                access.read_whole(location, name, &file.0).map_err(there)?;
                 Ok((file.0.clone(), Some(file)))
             }
         }
@@ -418,6 +492,19 @@ impl<'a> Place<'a> {
                 let written = access.write_whole(location, name, from).map_err(|e| e.to_api())?;
                 Ok(entry_json(&written))
             }
+        }
+    }
+}
+
+impl<'a> Place<'a> {
+    /// Whether a granted folder (or its own folder `path`) has the file `name` (a path within it
+    /// counted): for telling "not there" from something else going wrong.
+    fn listed(access: &dyn FolderAccess, location: &str, name: &str) -> bool {
+        match name.rsplit_once('/') {
+            Some((folder, _)) => access.list_at(location, folder).is_ok_and(|l| {
+                l.iter().any(|e| e.name.eq_ignore_ascii_case(name.rsplit('/').next().unwrap_or_default()))
+            }),
+            None => access.list(location).is_ok_and(|l| l.iter().any(|e| e.name.eq_ignore_ascii_case(name))),
         }
     }
 }
@@ -536,12 +623,24 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
     let location = grant.location.as_str();
     match method {
         "files.list" => {
-            let listed = access.list(location).map_err(|e| e.to_api())?;
+            let listed = match opt_text(args, "path")? {
+                Some(path) => access.list_at(location, path).map_err(|e| e.to_api())?,
+                None => access.list(location).map_err(|e| e.to_api())?,
+            };
             Ok(Value::Array(listed.iter().map(entry_json).collect()))
         }
         "files.read" => {
             let name = named(args, "path")?;
-            let size = access.list(location).map_err(|e| e.to_api())?.into_iter().find(|e| e.name == name);
+            let (folder, leaf) = match name.rsplit_once('/') {
+                Some((folder, leaf)) => (Some(folder), leaf),
+                None => (None, name),
+            };
+            let size = match folder {
+                Some(folder) => {
+                    access.list_at(location, folder).map_err(|e| e.to_api())?.into_iter().find(|e| e.name == leaf)
+                }
+                None => access.list(location).map_err(|e| e.to_api())?.into_iter().find(|e| e.name == name),
+            };
             let size = size.ok_or_else(|| ApiError::not_found(format!("no file `{name}` there")))?.size;
             if size > MOST_FILE as u64 {
                 return Err(ApiError::new("too_big", format!("`{name}` is over {MOST_FILE} bytes")));
@@ -566,6 +665,14 @@ pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
             let (from, to) = (named(args, "path")?, named(args, "to")?);
             let renamed = access.rename(location, from, to).map_err(|e| e.to_api())?;
             Ok(entry_json(&renamed))
+        }
+        "files.remove" => {
+            let name = named(args, "path")?;
+            let size = args.get("size").and_then(Value::as_u64).ok_or_else(|| ApiError::bad("`size` is missing"))?;
+            let modified = args.get("modified").and_then(Value::as_i64)
+                .ok_or_else(|| ApiError::bad("`modified` is missing"))?;
+            access.remove(location, name, size, modified).map_err(|e| e.to_api())?;
+            Ok(json!({}))
         }
         _ => Err(ApiError::unknown_method(method)),
     }

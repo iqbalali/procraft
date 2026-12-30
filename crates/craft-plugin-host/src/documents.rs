@@ -1,7 +1,8 @@
 //! The app's documents (its artworks, its projects: [`crate::format::App::calling_documents`]) as a
-//! plugin reaches them: listed as the gallery has them (`gallery.list`), one written out as the
-//! app's own file, the file Share makes (`document.export`), and a file brought in as a document
-//! (`gallery.import`): new, beside another, or in another's place.
+//! plugin reaches them: listed as the gallery has them (`gallery.list`, `gallery.stacks`), one
+//! written out as the app's own file, the file Share makes (`document.export`), a file brought in
+//! as a document (`gallery.import`): new, beside another, or in another's place, and the stacks
+//! (`gallery.stack`, `gallery.rename_stack`, `gallery.move`).
 //!
 //! Files go to and come from the plugin's own folder or one of its granted folders
 //! ([`crate::folders::Place`]) without passing through its memory; or, small enough, as base64.
@@ -39,6 +40,19 @@ pub struct DocumentEntry {
     pub stack: Option<String>,
     /// When it was last changed, milliseconds since 1970.
     pub modified_ms: i64,
+}
+
+/// A stack (a folder of documents) in the gallery, as a plugin is told it: its id and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackEntry {
+    pub stack: String,
+    pub name: String,
+}
+
+impl StackEntry {
+    pub fn to_json(&self) -> Value {
+        json!({ "stack": self.stack, "name": self.name })
+    }
 }
 
 impl DocumentEntry {
@@ -127,8 +141,25 @@ pub trait DocumentAccess {
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError>;
     /// Document `document` put at `at` (its place in the stack's order, as the gallery shows them,
-    /// counting from 0 and kept within it) in `stack`: none, its own; whether that counts.
+    /// counting from 0 and kept within it) in `stack`: none, its own; `` (empty), the gallery,
+    /// out of it.
     fn reorder(&self, document: &str, stack: Option<&str>, at: i64) -> Result<(), DocumentError>;
+    /// Every stack, in the gallery's order.
+    fn stacks(&self) -> Result<Vec<StackEntry>, DocumentError> {
+        let _ = self;
+        Err(DocumentError::Unsupported("this app's stacks can't be listed by plugins yet".into()))
+    }
+    /// A new stack of the `documents`, `name`d (the app's word for one if none), put `at` in the
+    /// gallery's order (or where its first document was). The stack, as `stacks` lists one.
+    fn make_stack(&self, documents: &[&str], name: Option<&str>, at: Option<i64>) -> Result<StackEntry, DocumentError> {
+        let _ = (documents, name, at);
+        Err(DocumentError::Unsupported("this app's stacks can't be made by plugins yet".into()))
+    }
+    /// The stack `stack` named `name`.
+    fn rename_stack(&self, stack: &str, name: &str) -> Result<(), DocumentError> {
+        let _ = (stack, name);
+        Err(DocumentError::Unsupported("this app's stacks can't be named by plugins yet".into()))
+    }
 }
 
 /// The formats `document.export` writes.
@@ -142,8 +173,10 @@ fn opt_text<'v>(args: &'v Value, key: &str) -> Result<Option<&'v str>, ApiError>
     }
 }
 
-/// `document.export { document?, format?, to? }`, `gallery.list { document? }` and
-/// `gallery.import { path, folder? | data, file, replace? | beside?, name? | suffix? }`: their
+/// `document.export { document?, format?, to? }`, `gallery.list { document? }`,
+/// `gallery.import { path, folder? | data, file, replace? | beside?, name? | suffix? }`,
+/// `gallery.move { document, at, stack? }`, `gallery.stacks {}`,
+/// `gallery.stack { documents, name?, at? }` and `gallery.rename_stack { stack, name }`: their
 /// answers, through the app's `access` (none: the app has no documents to reach) and the plugin's
 /// folders `at`.
 pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at: &FolderCall<'_>) -> Answer {
@@ -226,13 +259,42 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
             Ok(entry.map_err(|e| e.to_api())?.to_json())
         }
         "gallery.move" => {
-            let document = opt_text(args, "document")?.ok_or_else(|| ApiError::bad("`document` is the artwork to move"))?;
+            let document =
+                opt_text(args, "document")?.ok_or_else(|| ApiError::bad("`document` is the artwork to move"))?;
             let stack = opt_text(args, "stack")?;
             let at = args
                 .get("at")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| ApiError::bad("`at` is the place in the order, counting from 0"))?;
             access.reorder(document, stack, at).map_err(|e| e.to_api())?;
+            Ok(Value::Null)
+        }
+        "gallery.stacks" => {
+            Ok(Value::Array(access.stacks().map_err(|e| e.to_api())?.iter().map(StackEntry::to_json).collect()))
+        }
+        "gallery.stack" => {
+            let documents = match args.get("documents") {
+                None | Some(Value::Null) => return Err(ApiError::bad("`documents` are the artworks the stack holds")),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| ApiError::bad("`documents` are ids, as text")))
+                    .collect::<Result<Vec<String>, ApiError>>()?,
+                Some(_) => return Err(ApiError::bad("`documents` are the artworks the stack holds")),
+            };
+            if documents.is_empty() {
+                return Err(ApiError::bad("`documents` are the artworks the stack holds"));
+            }
+            let name = opt_text(args, "name")?;
+            let at = args.get("at").and_then(Value::as_i64);
+            Ok(access
+                .make_stack(&documents.iter().map(String::as_str).collect::<Vec<_>>(), name, at)
+                .map_err(|e| e.to_api())?
+                .to_json())
+        }
+        "gallery.rename_stack" => {
+            let stack = opt_text(args, "stack")?.ok_or_else(|| ApiError::bad("`stack` is the stack to name"))?;
+            let name = opt_text(args, "name")?.ok_or_else(|| ApiError::bad("`name` is what the stack is called"))?;
+            access.rename_stack(stack, name).map_err(|e| e.to_api())?;
             Ok(Value::Null)
         }
         _ => Err(ApiError::unknown_method(method)),

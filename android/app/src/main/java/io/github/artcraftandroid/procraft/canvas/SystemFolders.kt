@@ -15,7 +15,7 @@ import java.io.File
 /**
  * The folders picked with the system's folder picker (a document tree, its permission kept), as the
  * core reaches them for plugins' folders: their files listed, a file written in whole, renamed or read
- * out whole. Nothing here takes a file of the person's away; what goes where is the core's
+ * out whole, or removed when its expected stamp matches; what goes where is the core's
  * (crates/core folders.rs). A folder whose permission was taken back, or that is gone, is
  * [FolderException.Unreachable].
  */
@@ -26,7 +26,7 @@ class SystemFolders(context: Context) : FolderAccess {
     private class Child(val uri: Uri, val name: String, val size: Long, val modified: Long, val flags: Int)
 
     override fun list(location: String): List<FolderEntry> =
-        reaching(location) { tree -> children(tree).filter { listed(it.name) }.map { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) } }
+        reaching(location) { tree -> children(tree).filter { listed(it.name) }.map { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified, false) } }
 
     override fun writeWhole(location: String, name: String, from: String): FolderEntry = reaching(location) { tree ->
         if (!plainName(name)) throw FolderException.Failed(tr("{0} isn't a file's name", name))
@@ -52,7 +52,7 @@ class SystemFolders(context: Context) : FolderAccess {
         val there = before.firstOrNull { it.name == name }
         val placed = putInPlace(partial, there, name, hidden)
         children(tree).firstOrNull { it.uri == placed || it.name == name }
-            ?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) }
+            ?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified, false) }
             ?: throw FolderException.Failed(tr("{0} wasn't written", name))
     }
 
@@ -83,9 +83,22 @@ class SystemFolders(context: Context) : FolderAccess {
         if (child.flags and Document.FLAG_SUPPORTS_RENAME == 0) throw FolderException.Failed(tr("the folder can't rename {0}", from))
         val renamed = DocumentsContract.renameDocument(resolver, child.uri, to) ?: throw FolderException.Failed(tr("{0} couldn't be renamed", from))
         // (the provider names it, perhaps not quite as asked: the file as it is now)
-        children(tree).firstOrNull { it.uri == renamed }?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) }
-            ?: children(tree).firstOrNull { it.name == to }?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) }
+        children(tree).firstOrNull { it.uri == renamed }?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified, false) }
+            ?: children(tree).firstOrNull { it.name == to }?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified, false) }
             ?: throw FolderException.Failed(tr("{0} wasn't found once renamed", to))
+    }
+
+    override fun remove(location: String, name: String, size: ULong, modifiedMs: Long): Unit = reaching(location) { tree ->
+        if (!plainName(name)) throw FolderException.Failed(tr("{0} isn't a file's name", name))
+        val child = children(tree).firstOrNull { it.name == name }
+            ?: throw FolderException.Failed(tr("{0} isn't there", name))
+        if (child.size.coerceAtLeast(0).toULong() != size || child.modified != modifiedMs ||
+            child.flags and Document.FLAG_SUPPORTS_DELETE == 0) {
+            throw FolderException.Failed(tr("{0} changed or can't be deleted", name))
+        }
+        if (!DocumentsContract.deleteDocument(resolver, child.uri)) {
+            throw FolderException.Failed(tr("{0} couldn't be deleted", name))
+        }
     }
 
     /**

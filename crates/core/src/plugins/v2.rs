@@ -663,6 +663,11 @@ impl Plugins {
         self.folders.access()
     }
 
+    /// The app's way into paths within folders, if it gave one.
+    pub(crate) fn folder_path_access(&self) -> Option<Arc<dyn crate::folders::PathFolderAccess>> {
+        self.folders.path_access()
+    }
+
     /// The folders granted to version 2 plugin `id` (`files.pick_folder`), as rows of its card: each
     /// its name, Clear taking it back, a tap picking it again ([`Plugins::regrant_folder`]).
     fn granted_rows(&self, id: &str) -> Vec<super::PluginControl> {
@@ -782,6 +787,40 @@ impl Plugins {
         };
         host.post(json!({ "type": "command", "command": name, "args": args }));
         true
+    }
+
+    /// The command `command` (`<id>:<name>`) of a plugin that is on asked from the gallery (a
+    /// Pull or a Push): it runs, the plugins' work waited for, and what came in from a folder as
+    /// it ran taken for the caller (so the gallery's next look isn't told of it). None if no
+    /// plugin on has it.
+    pub fn plugin_command_brought(&self, command: &str) -> Option<crate::folders::FolderBroughtIn> {
+        if !self.run_plugin_command(command, json!({})) {
+            return None;
+        }
+        Some(self.wait_for_gallery_plugin())
+    }
+
+    /// Runs a gallery menu item by its registered action key, without an open canvas.
+    pub fn gallery_action_brought(&self, key: &str) -> Option<crate::folders::FolderBroughtIn> {
+        if !self.run_v2_action(key, None) {
+            return None;
+        }
+        Some(self.wait_for_gallery_plugin())
+    }
+
+    /// A notice from a plugin, for an app showing the gallery instead of a canvas.
+    pub fn take_plugin_notice(&self) -> Option<String> {
+        self.hooks.take_said()
+    }
+
+    fn wait_for_gallery_plugin(&self) -> crate::folders::FolderBroughtIn {
+        let until = std::time::Instant::now() + super::MOST_GALLERY_WAIT;
+        while self.hooks.v2_hosts().iter().any(|h| !h.idle() && !h.stopping())
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.folders.take_brought()
     }
 
     /// The app's command `name` with `args` queued for the app, as the artwork open shows the
@@ -1036,6 +1075,11 @@ impl Plugins {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// Whether a running plugin marks this action as having work waiting.
+    pub fn action_badged(&self, key: &str) -> bool {
+        self.hooks.v2_hosts().iter().any(|host| host.registry().badged_actions.contains(key))
     }
 
     // ---- panels

@@ -263,6 +263,9 @@ pub enum PluginPlace {
     Pen,
     /// In the Layers panel, a row of its own under the background's, by its label (interface 12).
     Layers,
+    /// In the gallery, beside the app's own rows (interface 23): Pull and the like, run while the
+    /// gallery is shown.
+    Gallery,
 }
 
 impl PluginPlace {
@@ -276,6 +279,7 @@ impl PluginPlace {
             "canvas" => Some(PluginPlace::Canvas),
             "pen" => Some(PluginPlace::Pen),
             "layers" => Some(PluginPlace::Layers),
+            "gallery" => Some(PluginPlace::Gallery),
             _ => None,
         }
     }
@@ -290,6 +294,7 @@ impl PluginPlace {
             PluginPlace::Canvas => "canvas",
             PluginPlace::Pen => "pen",
             PluginPlace::Layers => "layers",
+            PluginPlace::Gallery => "gallery",
         }
     }
 }
@@ -667,6 +672,21 @@ pub(crate) fn hooks_for_layers(kinds: &[String]) -> Option<Arc<Hooks>> {
 }
 
 impl Plugins {
+    pub(crate) fn gallery_artwork_saved(&self, dir: &std::path::Path) {
+        self.folders.note_saved(dir);
+        self.folders.artwork_saved(std::sync::Weak::new(), dir);
+        self.hooks.post_v2(crate::plugin_host::PluginEvent::DocumentSave, &crate::project::document_saved(dir));
+    }
+
+    pub(crate) fn gallery_stack_changed(&self, dir: &std::path::Path) {
+        let fields = serde_json::json!({ "stack": crate::folders::folder_name(dir) });
+        self.hooks.post_v2(crate::plugin_host::PluginEvent::GalleryStackChange, &fields);
+    }
+
+    pub(crate) fn gallery_deleted(&self, documents: &[String], stacks: &[String]) {
+        self.hooks.post_v2(crate::plugin_host::PluginEvent::GalleryDelete, &serde_json::json!({ "documents": documents, "stacks": stacks }));
+    }
+
     /// The file the picture round the canvas is read from, as a plugin on the surround picture's
     /// hook says (interface 11): one of its file controls of pictures with one picked. None for
     /// none.
@@ -3224,10 +3244,22 @@ impl Plugins {
     /// call, not for the main thread: with none on the hook, it does nothing.
     pub fn gallery_opened(&self, store: Arc<crate::gallery::ArtworkStore>) -> crate::folders::FolderBroughtIn {
         let event = crate::plugin_host::PluginEvent::GalleryOpen;
+        store.watch_with(self.me.clone());
         self.folders.note_gallery(PathBuf::from(store.root()));
-        let listening: Vec<_> =
-            self.hooks.v2_hosts().into_iter().filter(|host| host.events() & event.bit() != 0).collect();
-        self.hooks.post_v2(event, &serde_json::json!({}));
+        // Clear earlier results before starting plugins: their startup events can import artwork.
+        self.folders.take_brought();
+        let hooks = self.hooks();
+        let until = std::time::Instant::now() + MOST_GALLERY_WAIT;
+        while hooks.v2_hosts().iter().any(|host| !host.idle() && !host.stopping())
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let shown = crate::plugin_host::PluginEvent::GalleryShown;
+        let listening: Vec<_> = hooks.v2_hosts().into_iter()
+            .filter(|host| host.events() & (event.bit() | shown.bit()) != 0).collect();
+        hooks.post_v2(event, &serde_json::json!({}));
+        hooks.post_v2(shown, &serde_json::json!({}));
         let mut brought = self.folders.gallery_opened(&store);
         // what version 2 plugins bring in as it opens, waited for (at most so long: one that takes
         // longer comes in at the next look)
@@ -8187,5 +8219,15 @@ mod tests {
         assert!(plugins.set_switch(format!("{INFINITE}.lasso_fill"), false));
         assert!(card(&plugins, INFINITE).brush_controls.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+impl Plugins {
+    /// The app's way into paths within the folders picked for plugins (`files.list { path }` and
+    /// files reached by such a path), if it has one (interface 22). Not for the interfaces' own
+    /// use: beside [`Plugins::use_folder_access`], where the app's way into folders reaches them
+    /// by paths too.
+    pub fn use_path_access(&self, paths: Arc<dyn crate::folders::PathFolderAccess>) {
+        self.folders.use_path_access(paths);
     }
 }

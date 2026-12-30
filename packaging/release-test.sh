@@ -114,5 +114,29 @@ GITHUB_SERVER_URL=https://example.com notes v1.0.0-nightly.20261205.1
 grep -qF "(https://example.com/owner/repo/compare/v1.0.0...v1.0.0-nightly.20261205.1)." "$out" ||
   { echo "FAIL notes on another server: $(cat "$out")"; failed=1; }
 
+assets="$repo/assets"
+mkdir "$assets"
+version="$v-nightly.20261205.1"
+for suffix in android-arm64.apk linux-x86_64.deb macos-universal.dmg ipados-unsigned.ipa; do
+  printf 'test\n' >"$assets/procraft-$version-$suffix"
+done
+"$BASH" "$HERE/check-nightly-assets.sh" "$assets" "$version" || { echo "FAIL complete nightly installers"; failed=1; }
+for suffix in android-arm64.apk linux-x86_64.deb macos-universal.dmg ipados-unsigned.ipa; do
+  file="$assets/procraft-$version-$suffix"
+  : >"$file"
+  if "$BASH" "$HERE/check-nightly-assets.sh" "$assets" "$version" >/dev/null 2>&1; then
+    echo "FAIL accepted empty $suffix"; failed=1
+  fi
+  mv "$file" "$file.missing"
+  if "$BASH" "$HERE/check-nightly-assets.sh" "$assets" "$version" >/dev/null 2>&1; then
+    echo "FAIL accepted missing $suffix"; failed=1
+  fi
+  mv "$file.missing" "$file"
+  printf 'test\n' >"$file"
+done
+if "$BASH" "$HERE/check-nightly-assets.sh" "$assets" "$version-other" >/dev/null 2>&1; then
+  echo "FAIL accepted installers for another version"; failed=1
+fi
+
 if [ "$failed" = 0 ]; then echo "release-name.sh: all names right, every bad tag refused; nightly-notes.sh: notes right"; fi
 exit "$failed"
