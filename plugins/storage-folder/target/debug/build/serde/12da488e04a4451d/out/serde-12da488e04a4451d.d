@@ -1,0 +1,14 @@
+/Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/12da488e04a4451d/out/serde-12da488e04a4451d.d: /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/5ce06c826a59bdc8/out/private.rs
+
+/Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/12da488e04a4451d/out/libserde-12da488e04a4451d.rlib: /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/5ce06c826a59bdc8/out/private.rs
+
+/Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/12da488e04a4451d/out/libserde-12da488e04a4451d.rmeta: /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/5ce06c826a59bdc8/out/private.rs
+
+/Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs:
+/Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs:
+/Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs:
+/Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs:
+/Users/iqbalali/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs:
+/Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/5ce06c826a59bdc8/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/iqbalali/Code/procraft/plugins/storage-folder/target/debug/build/serde/5ce06c826a59bdc8/out

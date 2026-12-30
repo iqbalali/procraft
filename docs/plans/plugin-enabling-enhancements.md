@@ -51,4 +51,7 @@ so `White-out` appears alongside the built-in actions.
 
 I need to create better process for editing text. The text tool should remember the previously set properties, including size, etc. It currently only remembers some of the previously set properties and settings.
 
-I also need ability to save specific text settings as presets. And ability to pick between presets easily. Also ability to add a quick menu item to pick between saved text presets which applies to layer. Menu action needs to check which layer is long-pressed, and then select the layer and then run the text set preset to set the text
+I also need ability to save specific text settings as presets. And ability to pick between presets easily. 
+
+Also ability to add a quick menu item to pick between saved text presets which applies to layer. Menu action needs to check which layer is long-pressed, and then select the layer and then run the text set preset to set the text.
+
