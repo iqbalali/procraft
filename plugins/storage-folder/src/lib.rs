@@ -78,8 +78,10 @@ const VIDEO_KINDS: [&str; 2] = [TIME_LAPSE, "video"];
 /// and the gallery's order): the notes the app keeps are this device's alone, and the folder is
 /// what a sync app carries between them.
 const SHARED: &str = "ProCraft.json";
+const DELETION_JOURNAL: &str = "ProCraft-deletions.json";
 const DELETION_PREFIX: &str = "ProCraft-deletion-";
 const STACK_DELETION_PREFIX: &str = "ProCraft-stack-deletion-";
+const DELETION_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 /// The file in a stack's folder where the folder's own id is kept: made once when the folder is,
 /// the same on every device — by it the folder is known, its name never enters it.
 const STACK_ID: &str = "Stack.json";
@@ -151,17 +153,20 @@ struct PendingStackDeletion {
     name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Deletion {
     id: String,
     path: String,
     versions: BTreeSet<u64>,
     unidentified: bool,
+    deleted_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StackDeletion {
     id: String,
     name: String,
+    deleted_ms: i64,
 }
 
 fn artwork_identity(document: &str) -> String {
@@ -201,6 +206,115 @@ fn stack_deletion_marker(id: &str, name: &str) -> String {
     let data = json!({ "id": id, "name": name }).to_string();
     format!("{STACK_DELETION_PREFIX}{:016x}{:016x}.json",
         mixed(data.as_bytes(), 0x9E37_79B9_7F4A_7C15), mixed(data.as_bytes(), 0xC2B2_AE3D_27D4_EB4F))
+}
+
+fn now_ms() -> i64 {
+    call("app.info", &Value::Null)
+        .ok()
+        .and_then(|info| info.get("time_ms").and_then(Value::as_i64))
+        .unwrap_or(0)
+}
+
+fn deletion_json(deletion: &Deletion) -> Value {
+    let mut value = json!({
+        "id": deletion.id,
+        "path": deletion.path,
+        "versions": deletion.versions,
+        "deleted_ms": deletion.deleted_ms
+    });
+    if deletion.unidentified {
+        value["unidentified"] = true.into();
+    }
+    value
+}
+
+fn stack_deletion_json(deletion: &StackDeletion) -> Value {
+    json!({
+        "id": deletion.id,
+        "name": deletion.name,
+        "deleted_ms": deletion.deleted_ms
+    })
+}
+
+fn deletion_of(value: &Value, deleted_ms: i64) -> Result<Deletion, String> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "invalid deletion identity".to_owned())?;
+    let path = value
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "invalid deletion path".to_owned())?;
+    let versions: BTreeSet<u64> = value
+        .get("versions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid deletion versions".to_owned())?
+        .iter()
+        .map(|version| version.as_u64().ok_or_else(|| "invalid deletion version".to_owned()))
+        .collect::<Result<_, _>>()?;
+    if versions.is_empty() {
+        return Err("empty deletion versions".into());
+    }
+    Ok(Deletion {
+        id: id.to_owned(),
+        path: path.to_owned(),
+        versions,
+        unidentified: value.get("unidentified").and_then(Value::as_bool).unwrap_or(false),
+        deleted_ms: value.get("deleted_ms").and_then(Value::as_i64).unwrap_or(deleted_ms),
+    })
+}
+
+fn stack_deletion_of(value: &Value, deleted_ms: i64) -> Result<StackDeletion, String> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "invalid stack identity".to_owned())?;
+    let name = value.get("name").and_then(Value::as_str).ok_or_else(|| "invalid stack name".to_owned())?;
+    Ok(StackDeletion {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        deleted_ms: value.get("deleted_ms").and_then(Value::as_i64).unwrap_or(deleted_ms),
+    })
+}
+
+fn combined_deletions(input: Vec<Deletion>) -> Vec<Deletion> {
+    let mut combined: Vec<Deletion> = Vec::new();
+    for deletion in input {
+        if let Some(known) = combined.iter_mut().find(|known| known.id == deletion.id && known.path == deletion.path)
+        {
+            known.versions.extend(deletion.versions);
+            known.unidentified |= deletion.unidentified;
+            known.deleted_ms = known.deleted_ms.max(deletion.deleted_ms);
+        } else {
+            combined.push(deletion);
+        }
+    }
+    combined
+}
+
+fn combined_stack_deletions(input: Vec<StackDeletion>) -> Vec<StackDeletion> {
+    let mut combined: Vec<StackDeletion> = Vec::new();
+    for deletion in input {
+        if let Some(known) = combined.iter_mut().find(|known| known.id == deletion.id && known.name == deletion.name) {
+            known.deleted_ms = known.deleted_ms.max(deletion.deleted_ms);
+        } else {
+            combined.push(deletion);
+        }
+    }
+    combined
+}
+
+fn retain_recent_deletions(
+    deletions: &mut Vec<Deletion>,
+    stack_deletions: &mut Vec<StackDeletion>,
+    now: i64,
+) {
+    let cutoff = now.saturating_sub(DELETION_TTL_MS);
+    deletions.retain(|deletion| deletion.deleted_ms >= cutoff);
+    stack_deletions.retain(|deletion| deletion.deleted_ms >= cutoff);
 }
 
 #[derive(Default)]
@@ -388,7 +502,10 @@ impl StorageFolder {
                 return Ok(true);
             }
         }
-        let mut top = None;
+        let top = files::folder_list(FOLDER)?;
+        let (deletions, stack_deletions) = self
+            .deletion_history(&top)
+            .map_err(|message| Error { code: "deletion_record".into(), message })?;
         for (path, record) in notes.files.iter().filter(|(_, record)| !record.video) {
             if let Some(id) = record.artwork.as_deref()
                 && !documents.iter().any(|document| document.document == id)
@@ -398,17 +515,10 @@ impl StorageFolder {
                 if record.sync_id.is_none() {
                     record.sync_id = Some(artwork_identity(id));
                 }
-                let Ok((marker, _)) = deletion_marker(path, &record) else { return Ok(true) };
-                if top.is_none() {
-                    top = Some(files::folder_list(FOLDER)?);
-                }
-                let top = top.as_ref().expect("the folder was just listed");
-                if !top.iter().any(|entry| !entry.folder && entry.name == marker) {
-                    let deletions = self.deletions(top)
-                        .map_err(|message| Error { code: "deletion_record".into(), message })?;
-                    if !deletions.iter().any(|deletion| Self::deletion_matches(deletion, path, &record)) {
-                        return Ok(true);
-                    }
+                if deletion_marker(path, &record).is_err()
+                    || !deletions.iter().any(|deletion| Self::deletion_matches(deletion, path, &record))
+                {
+                    return Ok(true);
                 }
                 if self.on(DELETE_FROM_FOLDER) {
                     let present = if let Some((folder, name)) = path.rsplit_once('/') {
@@ -431,11 +541,10 @@ impl StorageFolder {
                 continue;
             }
             let Some(id) = note.id.as_deref() else { return Ok(true) };
-            if top.is_none() {
-                top = Some(files::folder_list(FOLDER)?);
-            }
-            let marker = stack_deletion_marker(id, &note.name);
-            if !top.as_ref().expect("the folder was just listed").iter().any(|entry| !entry.folder && entry.name == marker) {
+            if !stack_deletions
+                .iter()
+                .any(|deletion| deletion.id == id && deletion.name == note.name)
+            {
                 return Ok(true);
             }
         }
@@ -825,48 +934,103 @@ impl StorageFolder {
         kept
     }
 
-    fn deletions(&self, listing: &[FolderFile]) -> Result<Vec<Deletion>, String> {
-        let mut deletions = Vec::new();
-        for entry in listing.iter().filter(|entry| {
-            !entry.folder && entry.name.starts_with(DELETION_PREFIX) && entry.name.ends_with(".json")
-        }) {
-            let bytes = files::folder_read(FOLDER, &entry.name).map_err(|e| format!("reading {}: {e}", entry.name))?;
-            let value: Value = serde_json::from_slice(&bytes).map_err(|e| format!("reading {}: {e}", entry.name))?;
-            let id = value.get("id").and_then(Value::as_str).filter(|id| {
-                id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
-            }).ok_or_else(|| format!("invalid deletion identity in {}", entry.name))?;
-            let path = value.get("path").and_then(Value::as_str).filter(|path| !path.is_empty())
-                .ok_or_else(|| format!("invalid deletion path in {}", entry.name))?;
-            let versions: BTreeSet<u64> = value.get("versions").and_then(Value::as_array)
-                .ok_or_else(|| format!("invalid deletion versions in {}", entry.name))?
-                .iter().map(|version| version.as_u64().ok_or_else(|| format!("invalid version in {}", entry.name)))
-                .collect::<Result<_, _>>()?;
-            if versions.is_empty() {
-                return Err(format!("empty deletion versions in {}", entry.name));
+    fn write_deletion_history(
+        &self,
+        deletions: &[Deletion],
+        stack_deletions: &[StackDeletion],
+        legacy: &[FolderFile],
+    ) -> Result<(), String> {
+        let journal = json!({
+            "version": 1,
+            "artworks": deletions.iter().map(deletion_json).collect::<Vec<_>>(),
+            "stacks": stack_deletions.iter().map(stack_deletion_json).collect::<Vec<_>>()
+        });
+        files::folder_write(FOLDER, DELETION_JOURNAL, journal.to_string().as_bytes())
+            .map_err(|e| format!("writing {DELETION_JOURNAL}: {e}"))?;
+        for entry in legacy {
+            if let Err(e) = files::folder_remove(FOLDER, &entry.name, entry.size, entry.modified) {
+                log(LogLevel::Warning, &format!("removing migrated deletion record {}: {e}", entry.name));
             }
-            let unidentified = value.get("unidentified").and_then(Value::as_bool).unwrap_or(false);
-            deletions.push(Deletion { id: id.to_owned(), path: path.to_owned(), versions, unidentified });
         }
-        Ok(deletions)
+        Ok(())
     }
 
-    fn stack_deletions(&self, listing: &[FolderFile]) -> Result<Vec<StackDeletion>, String> {
+    /// Read the one deletion journal, migrating legacy per-deletion files and dropping records
+    /// older than 90 days. A failed migration leaves the old files available to older clients.
+    fn deletion_history(
+        &self,
+        listing: &[FolderFile],
+    ) -> Result<(Vec<Deletion>, Vec<StackDeletion>), String> {
         let mut deletions = Vec::new();
-        for entry in listing.iter().filter(|entry| {
-            !entry.folder && entry.name.starts_with(STACK_DELETION_PREFIX) && entry.name.ends_with(".json")
-        }) {
-            let bytes = files::folder_read(FOLDER, &entry.name).map_err(|e| format!("reading {}: {e}", entry.name))?;
-            let value: Value = serde_json::from_slice(&bytes).map_err(|e| format!("reading {}: {e}", entry.name))?;
-            let id = value.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
-                .ok_or_else(|| format!("invalid stack identity in {}", entry.name))?;
-            let name = value.get("name").and_then(Value::as_str)
-                .ok_or_else(|| format!("invalid stack name in {}", entry.name))?;
-            if stack_deletion_marker(id, name) != entry.name {
-                return Err(format!("invalid stack deletion record {}", entry.name));
+        let mut stack_deletions = Vec::new();
+        let journal_modified = listing
+            .iter()
+            .find(|entry| !entry.folder && entry.name == DELETION_JOURNAL)
+            .map_or(0, |entry| entry.modified);
+        match files::folder_read(FOLDER, DELETION_JOURNAL) {
+            Ok(bytes) => {
+                let value: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("reading {DELETION_JOURNAL}: {e}"))?;
+                if value.get("version").and_then(Value::as_u64) != Some(1) {
+                    return Err(format!("unknown version in {DELETION_JOURNAL}"));
+                }
+                let artworks = value
+                    .get("artworks")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| format!("invalid artworks in {DELETION_JOURNAL}"))?;
+                let stacks = value
+                    .get("stacks")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| format!("invalid stacks in {DELETION_JOURNAL}"))?;
+                for item in artworks {
+                    deletions.push(deletion_of(item, journal_modified)?);
+                }
+                for item in stacks {
+                    stack_deletions.push(stack_deletion_of(item, journal_modified)?);
+                }
             }
-            deletions.push(StackDeletion { id: id.to_owned(), name: name.to_owned() });
+            Err(e) if e.code == "not_found" => {}
+            Err(e) => return Err(format!("reading {DELETION_JOURNAL}: {e}")),
         }
-        Ok(deletions)
+
+        let legacy: Vec<FolderFile> = listing
+            .iter()
+            .filter(|entry| {
+                !entry.folder
+                    && ((entry.name.starts_with(DELETION_PREFIX) && entry.name.ends_with(".json"))
+                        || (entry.name.starts_with(STACK_DELETION_PREFIX) && entry.name.ends_with(".json")))
+            })
+            .cloned()
+            .collect();
+        for entry in &legacy {
+            let bytes = match files::folder_read(FOLDER, &entry.name) {
+                Ok(bytes) => bytes,
+                Err(e) if e.code == "not_found" => continue,
+                Err(e) => return Err(format!("reading {}: {e}", entry.name)),
+            };
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("reading {}: {e}", entry.name))?;
+            if entry.name.starts_with(STACK_DELETION_PREFIX) {
+                let deletion = stack_deletion_of(&value, entry.modified)?;
+                if stack_deletion_marker(&deletion.id, &deletion.name) != entry.name {
+                    return Err(format!("invalid stack deletion record {}", entry.name));
+                }
+                stack_deletions.push(deletion);
+            } else {
+                deletions.push(deletion_of(&value, entry.modified)?);
+            }
+        }
+
+        let now = now_ms();
+        let before = (deletions.len(), stack_deletions.len());
+        deletions = combined_deletions(deletions);
+        stack_deletions = combined_stack_deletions(stack_deletions);
+        retain_recent_deletions(&mut deletions, &mut stack_deletions, now);
+        let changed = !legacy.is_empty() || before != (deletions.len(), stack_deletions.len());
+        if changed {
+            self.write_deletion_history(&deletions, &stack_deletions, &legacy)?;
+        }
+        Ok((deletions, stack_deletions))
     }
 
     fn note_deleted_stacks(&mut self, only: Option<&BTreeSet<String>>) -> u32 {
@@ -879,6 +1043,14 @@ impl StorageFolder {
             }
         };
         let mut failed = 0;
+        let (deletions, mut stack_deletions) = match self.deletion_history(&listing) {
+            Ok(history) => history,
+            Err(e) => {
+                log(LogLevel::Warning, &format!("reading deletion history: {e}"));
+                return 1;
+            }
+        };
+        let before = stack_deletions.len();
         for note in notes.stacks.values().filter(|note| {
             !note.stack.is_empty() && only.is_none_or(|ids| ids.contains(&note.stack))
                 && !stacks.iter().any(|stack| stack.stack == note.stack)
@@ -888,21 +1060,31 @@ impl StorageFolder {
                 failed += 1;
                 continue;
             };
-            let name = stack_deletion_marker(id, &note.name);
-            if !listing.iter().any(|entry| !entry.folder && entry.name == name)
-                && let Err(e) = files::folder_write(FOLDER, &name, json!({ "id": id, "name": note.name }).to_string().as_bytes())
-            {
-                self.failed("noting a deleted stack", &e);
-                failed += 1;
+            if !stack_deletions.iter().any(|deletion| deletion.id == id && deletion.name == note.name) {
+                stack_deletions.push(StackDeletion {
+                    id: id.to_owned(),
+                    name: note.name.clone(),
+                    deleted_ms: now_ms(),
+                });
             }
+        }
+        if stack_deletions.len() != before
+            && let Err(e) = self.write_deletion_history(&deletions, &stack_deletions, &[])
+        {
+            log(LogLevel::Warning, &format!("noting deleted stacks: {e}"));
+            failed += 1;
         }
         failed
     }
 
     fn note_deletion(&self, path: &str, record: &Record, listing: &[FolderFile]) -> Result<(), String> {
-        let (name, data) = deletion_marker(path, record)?;
-        if !listing.iter().any(|entry| entry.name == name && !entry.folder) {
-            files::folder_write(FOLDER, &name, data.as_bytes()).map_err(|e| format!("noting deletion of {path}: {e}"))?;
+        let (_, data) = deletion_marker(path, record)?;
+        let value: Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+        let candidate = deletion_of(&value, now_ms())?;
+        let (mut deletions, stack_deletions) = self.deletion_history(listing)?;
+        if !deletions.iter().any(|deletion| Self::deletion_matches(deletion, path, record)) {
+            deletions.push(candidate);
+            self.write_deletion_history(&deletions, &stack_deletions, &[])?;
         }
         Ok(())
     }
@@ -1589,19 +1771,11 @@ impl StorageFolder {
         }
         let theirs: Vec<&FolderFile> = listing.iter().filter(|e| self.brings(&e.name)).collect();
         notes.follow_renames(&listing, &theirs);
-        let deletions = match self.deletions(&listing) {
-            Ok(deletions) => deletions,
+        let (deletions, stack_deletions) = match self.deletion_history(&listing) {
+            Ok(history) => history,
             Err(e) => {
                 log(LogLevel::Warning, &e);
-                let _ = ui::notice("Pull failed: a deletion record couldn't be read.");
-                return;
-            }
-        };
-        let stack_deletions = match self.stack_deletions(&listing) {
-            Ok(deletions) => deletions,
-            Err(e) => {
-                log(LogLevel::Warning, &e);
-                let _ = ui::notice("Pull failed: a stack deletion record couldn't be read.");
+                let _ = ui::notice("Pull failed: the deletion journal couldn't be read.");
                 return;
             }
         };
@@ -2333,6 +2507,39 @@ mod tests {
             &[file("Cat.procraft", 10, 6)],
             &document
         ));
+    }
+
+    #[test]
+    fn deletion_journal_merges_records_and_expires_them_after_ninety_days() {
+        let old = 1_000_000;
+        let recent = old + DELETION_TTL_MS;
+        let mut first = Deletion {
+            id: "1234567890abcdef1234567890abcdef".into(),
+            path: "Cat.procraft".into(),
+            versions: [7].into_iter().collect(),
+            unidentified: false,
+            deleted_ms: recent - 1,
+        };
+        let second = Deletion {
+            versions: [8].into_iter().collect(),
+            unidentified: true,
+            deleted_ms: recent,
+            ..first.clone()
+        };
+        let merged = combined_deletions(vec![first.clone(), second]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].versions, [7, 8].into_iter().collect());
+        assert!(merged[0].unidentified);
+        first.deleted_ms = old - 1;
+        let mut deletions = vec![first, merged[0].clone()];
+        let mut stacks = vec![
+            StackDeletion { id: "stack-a".into(), name: "A".into(), deleted_ms: old - 1 },
+            StackDeletion { id: "stack-b".into(), name: "B".into(), deleted_ms: old + 1 },
+        ];
+        retain_recent_deletions(&mut deletions, &mut stacks, old + DELETION_TTL_MS);
+        assert_eq!(deletions, vec![merged[0].clone()]);
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].id, "stack-b");
     }
 
     fn file(name: &str, size: u64, modified: i64) -> FolderFile {

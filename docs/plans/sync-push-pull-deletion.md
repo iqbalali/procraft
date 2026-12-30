@@ -1,8 +1,8 @@
 # Plan: Storage-Folder Sync — Push/Pull Controls, Confirm Gate, Deletion Handling
 
 Status: historical proposal; implementation differs. See [plugin documentation](../plugins.md)
-for current behavior. In particular, deletion records are independent files kept indefinitely,
-not entries in `ProCraft.json` with the unconditional 30-day expiry proposed below.
+for current behavior. In particular, deletion records share `ProCraft-deletions.json` and expire
+after 90 days.
 Scope: desktop-first (Android folder plugin is stalled — no SAF subpath support; `unsupported` paths must stay graceful)
 
 ## Context

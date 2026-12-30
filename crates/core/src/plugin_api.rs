@@ -250,6 +250,9 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
                 "version": crate::plugin_v2::APP_VERSION,
                 "api": [crate::plugin_v2::API],
                 "platform": std::env::consts::OS,
+                "time_ms": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX)),
                 "documents": app.documents,
                 "document_extensions": crate::folders::BROUGHT_EXTENSIONS,
             }))

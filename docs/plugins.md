@@ -1586,11 +1586,13 @@ Deleting a stack removes its recorded packages when the switch is on, but leaves
 other files. Artwork and stack deletions are recorded independently of this switch and brought into
 other devices' galleries. An artwork edited or open on another device is kept instead of being
 deleted; a renamed or nonempty stack is kept too.
-Remote gallery deletions are permanent and do not go to desktop Trash. Deletion records are separate
-`ProCraft-deletion-*.json` and `ProCraft-stack-deletion-*.json` files in the shared folder, retained
-indefinitely; the folder-sync service transports them but does not interpret them. They prevent
-recorded older versions from being brought back, even when files arrive out of order. Every device
-must run a version of ProCraft that understands these records; older versions cannot honor them.
+Remote gallery deletions are permanent and do not go to desktop Trash. Artwork and stack deletion
+records are kept together in `ProCraft-deletions.json` for 90 days; older records are pruned when
+sync next reads the folder. Legacy `ProCraft-deletion-*.json` and
+`ProCraft-stack-deletion-*.json` files are migrated into that journal and removed. The folder-sync
+service transports the journal but does not interpret it. Records prevent older versions from
+being brought back when files arrive out of order. Every device must run a version of ProCraft that
+understands the journal; older versions cannot honor deletions recorded only there.
 Do not remove
 these records while an old device or an old copy might still return. This does not register devices
 or automatically compact the records.
