@@ -1076,7 +1076,11 @@ impl StorageFolder {
     /// Document `document` was left: what waits for it goes before long.
     fn left(&mut self, document: &str) {
         if let Some(waiting) = self.waiting.iter_mut().find(|w| w.document == document) {
-            waiting.others.extend(timers::after(LEFT).ok());
+            // One longest timer and at most one leave timer are enough. Repeated close messages
+            // must not accumulate timer ids while a document is busy.
+            if waiting.others.len() < 2 {
+                waiting.others.extend(timers::after(LEFT).ok());
+            }
         }
     }
 
@@ -1200,6 +1204,7 @@ impl StorageFolder {
                 self.retouched(&mut notes, entry);
             }
         }
+
         for (path, record) in notes.files.iter_mut().filter(|(_, record)| record.artwork.as_deref() == Some(id)) {
             if record.sync_id.is_none() && !record.identity_pending {
                 record.sync_id = Some(artwork_identity(id));
@@ -1365,6 +1370,34 @@ impl StorageFolder {
         self.bring_in(true, true);
     }
 
+    /// Whether `document` already has the folder record and file that `keep` would leave alone.
+    /// Push can skip unchanged documents without listing and merging the whole folder for each.
+    fn kept_already(&self, notes: &Notes, listing: &[FolderFile], document: &Document) -> bool {
+        let Some((path, record)) = notes
+            .files
+            .iter()
+            .find(|(_, record)| !record.video && record.artwork.as_deref() == Some(document.document.as_str()))
+        else {
+            return false;
+        };
+        if record.revision.as_deref() != Some(document.revision.as_str())
+            || record.named.as_deref() != Some(document.file_name.as_str())
+        {
+            return false;
+        }
+        let expected_folder = document.stack.as_deref().and_then(|stack| notes.stack_folder(stack));
+        let actual_folder = path.rsplit_once('/').map(|(folder, _)| folder);
+        if document.stack.is_some() && expected_folder.is_none() {
+            return false;
+        }
+        if expected_folder.as_deref() != actual_folder {
+            return false;
+        }
+        listing
+            .iter()
+            .any(|entry| entry.name == *path && !entry.folder && notes.unchanged(entry))
+    }
+
     /// The person asked Push: what was waiting for its saves to stop is kept now, and every
     /// document of the gallery's looked at — only what changed written, as a keep is, the notes
     /// with it. What a Pull was holding back is let go (the folder is as the gallery is now).
@@ -1420,8 +1453,15 @@ impl StorageFolder {
                 Outcome::Unchanged => unchanged += 1,
             }
         }
+        let unchanged_snapshot = self.state().map(|(notes, listing)| (notes, listing));
         for document in documents {
             if seen.contains(&document.document) {
+                continue;
+            }
+            if unchanged_snapshot.as_ref().is_some_and(|(notes, listing)| {
+                self.kept_already(notes, listing, &document)
+            }) {
+                unchanged += 1;
                 continue;
             }
             match self.keep(&document.document) {
@@ -2049,8 +2089,7 @@ impl StorageFolder {
         if stamp.size != entry.size || stamp.modified == entry.modified {
             return false;
         }
-        let Ok(bytes) = files::folder_read(FOLDER, &entry.name) else { return false };
-        if notes::digest_of(&bytes) != digest {
+        if self.digest_of_file(&entry.name) != Some(digest) {
             return false;
         }
         if let Some(record) = notes.files.get_mut(&entry.name) {
@@ -2254,6 +2293,46 @@ mod tests {
         with_folder_renamed(&mut listing, "Cats", "Felines");
         let named: Vec<String> = listing.iter().map(|e| e.name.clone()).collect();
         assert_eq!(named, ["Felines/Cat.procraft", "Dog.procraft", "Bats/Bat.procraft"]);
+    }
+
+    #[test]
+    fn push_recognizes_a_document_that_is_already_kept() {
+        let document = Document {
+            document: "d1".into(),
+            name: "Cat".into(),
+            file_name: "Cat".into(),
+            extension: "procraft".into(),
+            revision: "4".into(),
+            ..Document::default()
+        };
+        let listing = [file("Cat.procraft", 10, 5)];
+        let notes = Notes {
+            files: [(
+                "Cat.procraft".into(),
+                Record {
+                    stamp: Some(Stamp { size: 10, modified: 5 }),
+                    artwork: Some(document.document.clone()),
+                    revision: Some(document.revision.clone()),
+                    named: Some(document.file_name.clone()),
+                    ..Record::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Notes::default()
+        };
+        let storage = StorageFolder::default();
+        assert!(storage.kept_already(&notes, &listing, &document));
+        assert!(!storage.kept_already(
+            &notes,
+            &listing,
+            &Document { revision: "5".into(), ..document.clone() }
+        ));
+        assert!(!storage.kept_already(
+            &notes,
+            &[file("Cat.procraft", 10, 6)],
+            &document
+        ));
     }
 
     fn file(name: &str, size: u64, modified: i64) -> FolderFile {
