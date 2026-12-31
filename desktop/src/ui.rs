@@ -319,6 +319,10 @@ pub struct Interface {
     named: Option<(Named, Instant)>,
     /// Text being added or edited.
     text: crate::text::TextEditor,
+    /// The looks of text kept by name: the style sheet's dropdown and the QuickMenu's Text presets.
+    text_presets: std::sync::Arc<procraft_core::KeptTextPresets>,
+    /// The kept looks listed where the QuickMenu was opened, for the text layer chosen under it.
+    text_presets_pop: Option<(egui::Pos2, u64)>,
     /// A field had the keys as the last frame ended.
     typing: bool,
 }
@@ -442,6 +446,10 @@ impl Interface {
             brush_now: None,
             brush_last: None,
             text: crate::text::TextEditor::default(),
+            text_presets: procraft_core::KeptTextPresets::open(
+                crate::files::app_dir().join("text-presets.json").to_string_lossy().into_owned(),
+            ),
+            text_presets_pop: None,
             typing: false,
         }
     }
@@ -918,6 +926,7 @@ impl Interface {
             self.drop.show(&ctx, session, to_hex(self.colours.rgb()), 0.0);
             self.copy_paste_panel(&ctx, session);
             self.layer_choice(&ctx, session);
+            self.text_presets_popover(&ctx, session);
             self.quick_menu(&ctx, session);
             self.blocked_alert(&ctx, session);
             self.pdf_quality_alert(&ctx);
@@ -1353,6 +1362,7 @@ impl Interface {
         self.drop.show(&ctx, session, to_hex(self.colours.rgb()), bar_bottom);
         self.copy_paste_panel(&ctx, session);
         self.layer_choice(&ctx, session);
+        self.text_presets_popover(&ctx, session);
         self.quick_menu(&ctx, session);
         self.blocked_alert(&ctx, session);
         _ = self.model_warning_alert.show(&ctx, &mut self.look);
@@ -1570,7 +1580,7 @@ impl Interface {
         if self.text.editing() && session.editing_text().is_none() {
             self.text.end(session, true);
         }
-        match self.text.show(ctx, &mut self.look, session) {
+        match self.text.show(ctx, &mut self.look, session, &self.text_presets) {
             Some(Said::Notice(text, warning)) => self.overlays.done(text, warning),
             Some(Said::Undo) => self.undo(session),
             Some(Said::Redo) => self.redo(session),
@@ -2222,6 +2232,18 @@ impl Interface {
                 crate::files::keep_gestures(&self.gestures.kept());
             }
             QuickAction::AddText => self.add_text(ctx, session),
+            QuickAction::TextPresets => {
+                // the text under the menu becomes current, and its kept looks are listed there to take
+                let at = at * ctx.pixels_per_point();
+                let id = session.layers_at(at.x, at.y).into_iter().find(|&id| session.layer_text(id).is_some());
+                match id {
+                    Some(id) => {
+                        session.select_layer(id);
+                        self.text_presets_pop = Some((at / ctx.pixels_per_point(), id));
+                    }
+                    None => crate::files::say(tr("No text under there.")),
+                }
+            }
             QuickAction::LayerSelect => {
                 let ppp = ctx.pixels_per_point();
                 self.layer_select(ctx, session, at.x * ppp, at.y * ppp);
@@ -2238,6 +2260,18 @@ impl Interface {
             session.select_layer(id);
         }
         self.layer_choice = None;
+    }
+
+    /// Text presets' list (the QuickMenu's Text presets), while it is up: a look taken onto the
+    /// text layer chosen where the menu was opened.
+    fn text_presets_popover(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let Some((at, id)) = self.text_presets_pop else { return };
+        let at = egui::Rect::from_center_size(at, egui::vec2(1.0, 1.0));
+        if crate::text_presets::show(ctx, at, &self.text_presets.list(), &mut self.look, |look| {
+            session.text_apply_preset(Some(id), look.look.clone());
+        }) {
+            self.text_presets_pop = None;
+        }
     }
 
     /// Transform on (the current layer, or what is selected of it, in a box) or off (kept).

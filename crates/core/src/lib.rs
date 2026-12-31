@@ -271,6 +271,7 @@ mod text;
 mod text_draw;
 #[cfg(test)]
 mod text_fuzz_tests;
+mod text_presets;
 mod text_runs;
 #[cfg(test)]
 mod text_touch_tests;
@@ -456,9 +457,9 @@ pub use plugins::{
     ColourWheelPlace, ColourWheelSide, DrawnAlign, DrawnOp, DrawnPanel, DrawnPointer, DrawnRect, FULL_ACCESS_WARNING,
     InterfacePart, NoticeKind, PickedFile, PluginAction, PluginChoice, PluginColour, PluginControl, PluginFeature,
     PluginFileKind, PluginFolder, PluginHeader, PluginInfo, PluginMenuPlace, PluginOffer, PluginPart, PluginPick,
-    PluginPickFrom, PluginPicture, PluginPlace, PluginPlatform, PluginPressed, PluginRequest, PluginResponse,
-    PluginSlider, PluginSource, PluginSwitch, PluginTexture, PluginQuickItem, Plugins, SafeModeOffer, SizeDrag, SliderLook,
-    WEB_PANEL_SCHEME, WebAnswer, WebPanel, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
+    PluginPickFrom, PluginPicture, PluginPlace, PluginPlatform, PluginPressed, PluginQuickItem, PluginRequest,
+    PluginResponse, PluginSlider, PluginSource, PluginSwitch, PluginTexture, Plugins, SafeModeOffer, SizeDrag,
+    SliderLook, WEB_PANEL_SCHEME, WebAnswer, WebPanel, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
     plugin_file_most_bytes, plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices,
     plugin_slider_chosen, plugin_slider_on_knob, plugin_slider_shown, plugin_slider_whole,
 };
@@ -529,6 +530,7 @@ pub use text_draw::{
     text_box, text_caret, text_families, text_index_from_utf16, text_index_to_utf16, text_style_faces, text_styles,
     text_typefaces,
 };
+pub use text_presets::{KeptTextPresets, TextPreset, TextPresetLook, run_changes};
 pub use text_runs::TextStyleChange;
 pub use timelapse::{
     SegmentPlan, TIME_LAPSE_FPS, TIME_LAPSE_INTRO_FRAMES, TimeLapse, TimeLapseClip, TimeLapseSettings,

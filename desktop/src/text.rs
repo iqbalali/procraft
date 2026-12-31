@@ -16,12 +16,14 @@ use egui::{
     TextureHandle, TextureOptions, UiBuilder, Vec2, pos2, vec2,
 };
 use procraft_core::{
-    CanvasSession, TextAlignment, TextDraw, TextDrawn, TextHandle, TextInfo, TextRunInfo, TextSide, TextStyleChange,
+    CanvasSession, KeptTextPresets, TextAlignment, TextDraw, TextDrawn, TextHandle, TextInfo, TextPresetLook,
+    TextRunInfo, TextSide, TextStyleChange,
 };
 
 use crate::alert::{Alert, Answer, Asking};
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, text};
+use procraft_core::run_changes;
 
 const SHEET_FILL: Themed = Themed(0xFF535353, 0xFFF3F6F7);
 const SHEET_BAR: Themed = Themed(0xFF4F4F4F, 0xFFF3F6F7);
@@ -230,6 +232,14 @@ pub struct TextEditor {
     style_open: bool,
     before_style: Option<TextInfo>,
     page: usize,
+    /// The style sheet's button under the box, as placed (none while the sheet is open).
+    pill: Option<Rect>,
+    /// The kept looks' dropdown is open.
+    preset_menu: bool,
+    /// The dropdown open to look after the presets (renamed and deleted), not to take one.
+    preset_manage: bool,
+    /// The preset last taken (its name, shown in the dropdown's row).
+    preset_chosen: Option<String>,
     drawer: Drawer,
     geometry: Option<Geometry>,
     /// The chosen letters ringed, for which text and letters, and where on the canvas.
@@ -381,6 +391,9 @@ impl TextEditor {
         self.told = self.chosen;
         self.choose_all = true;
         self.style_open = false;
+        self.pill = None;
+        self.preset_menu = false;
+        self.preset_manage = false;
         self.before_style = None;
         self.dragging = None;
         self.clicked = None;
@@ -406,6 +419,35 @@ impl TextEditor {
         if let Some(now) = session.text_restyle(start as u32, end as u32, change) {
             self.info = Some(now);
             self.draw(session);
+        }
+    }
+
+    /// The look of a preset taken onto the letters chosen (or the whole text, with only a caret),
+    /// its ways onto the text.
+    fn take_look(&mut self, session: &CanvasSession, look: &TextPresetLook) {
+        // with no letters chosen the look goes onto all of them (a caret only styles what is
+        // typed next, and nothing would show of it)
+        let all = self.chosen.0 == self.chosen.1;
+        let end = self.info.as_ref().map_or(0, |i| i.text.chars().count());
+        for change in run_changes(&look.run) {
+            if all {
+                let chosen = std::mem::replace(&mut self.chosen, (0, end));
+                self.restyle(session, change);
+                self.chosen = chosen;
+            } else {
+                self.restyle(session, change);
+            }
+        }
+        let (align, vertical, all_caps, leading) = (look.align, look.vertical, look.all_caps, look.leading);
+        if let Some(info) = self.info.as_ref()
+            && (info.align, info.vertical, info.all_caps, info.leading) != (align, vertical, all_caps, leading)
+        {
+            self.change(session, |t| {
+                t.align = align;
+                t.vertical = vertical;
+                t.all_caps = all_caps;
+                t.leading = leading;
+            });
         }
     }
 
@@ -470,6 +512,9 @@ impl TextEditor {
         self.drawer.forget();
         session.text_end(keep);
         self.style_open = false;
+        self.pill = None;
+        self.preset_menu = false;
+        self.preset_manage = false;
         self.geometry = None;
         self.ring = None;
         self.dragging = None;
@@ -494,7 +539,13 @@ impl TextEditor {
     }
 
     /// The editor, while text is edited, and the question about rasterizing.
-    pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession) -> Option<Said> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        presets: &std::sync::Arc<KeptTextPresets>,
+    ) -> Option<Said> {
         self.ctx = Some(ctx.clone());
         let mut said = None;
         let answer = self.rasterize.show(ctx, look);
@@ -553,10 +604,13 @@ impl TextEditor {
             .fixed_pos(pos2(screen.left(), screen.bottom() - tall))
             .order(Order::Foreground)
             .fade_in(false)
-            .show(
-                ctx,
-                |ui| if self.style_open { self.style_sheet(ui, look, session, screen) } else { self.bar(ui, screen) },
-            )
+            .show(ctx, |ui| {
+                if self.style_open {
+                    self.style_sheet(ui, look, session, screen, presets)
+                } else {
+                    self.bar(ui, screen)
+                }
+            })
             .inner;
         said.or(asked)
     }
@@ -607,6 +661,17 @@ impl TextEditor {
         let screen = ctx.content_rect();
         let blue = argb(BOX_LINE);
         let outline = argb(BOX_OUTLINE);
+        // the style sheet's button, just under the box (the bar at the foot has it too)
+        let pill = if self.style_open {
+            None
+        } else {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::unique("text pill")));
+            let wide = crate::look::text_width(&painter, "Edit style", 13.0, Weight::Regular) + 28.0;
+            let x = (upright.center().x - wide / 2.0).clamp(screen.left() + 8.0, screen.right() - 8.0 - wide);
+            let y = (upright.bottom() + 10.0).min(screen.bottom() - TEXT_BAR - 32.0).max(screen.top() + 8.0);
+            Some(Rect::from_min_size(pos2(x, y), vec2(wide, 28.0)))
+        };
+        self.pill = pill;
         let mut ended = false;
         egui::Area::new(Id::unique("text editor")).fixed_pos(screen.min).order(Order::Middle).fade_in(false).show(
             ctx,
@@ -615,6 +680,15 @@ impl TextEditor {
                 // a press where this is on top (not on the bar, the sheet or an alert)
                 let (pressed, at) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
                 if pressed
+                    && let Some(p) = at
+                    // the style sheet's button opens it, whatever layer a press of its own would
+                    // find (its pill is the editor's to take)
+                    && let Some(pill) = self.pill
+                    && pill.contains(p)
+                {
+                    self.before_style = self.info.clone();
+                    self.style_open = true;
+                } else if pressed
                     && let Some(p) = at
                     && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
                 {
@@ -662,6 +736,18 @@ impl TextEditor {
                         painter.circle_filled(from.0, 6.0, blue);
                         painter.circle_filled(to.1, 6.0, blue);
                     }
+                }
+                if let Some(pill) = self.pill {
+                    painter.rect_filled(pill, 14.0, argb(KEYBOARD_BAR));
+                    text(
+                        &painter,
+                        pill.center(),
+                        Align2::CENTER_CENTER,
+                        tr("Edit style"),
+                        13.0,
+                        Weight::Regular,
+                        argb(SHEET_INK),
+                    );
                 }
                 self.field(ui, upright.min);
             },
@@ -750,8 +836,10 @@ impl TextEditor {
             self.told = self.chosen;
             session.text_select(self.chosen.0 as u32, self.chosen.1 as u32);
         }
-        // Escape is Done
-        if crate::ui::escape(ctx) {
+        // Escape closes the preset dropdown, else it is Done
+        if self.preset_menu {
+            self.preset_menu = false;
+        } else if crate::ui::escape(ctx) {
             self.end(session, true);
         }
         None
@@ -854,12 +942,14 @@ impl TextEditor {
     /// The style sheet along the bottom: a bar (the keyboard back, cut, copy and paste, import a
     /// font, Cancel, Done); then the font, style, design and attributes cards, side by side when
     /// wide, else Typeface or Design, switched at the bottom.
+    #[allow(clippy::too_many_arguments)]
     fn style_sheet(
         &mut self,
         ui: &mut egui::Ui,
         look: &mut Look,
         session: &CanvasSession,
         screen: Rect,
+        presets: &std::sync::Arc<KeptTextPresets>,
     ) -> Option<Said> {
         let wide = screen.width() >= WIDE_SHEET;
         let sheet = Rect::from_min_max(
@@ -925,7 +1015,17 @@ impl TextEditor {
             ink,
         );
         let import = Rect::from_min_max(pos2(import.left() - 14.0, cy - 21.5), pos2(import.right() + 14.0, cy + 21.5));
-        painter.set(behind, Shape::rect_filled(import.union(cancel), 21.5, argb(SHEET_CAPSULE)));
+        let save = text(
+            &painter,
+            pos2(import.left() - 14.0, cy),
+            Align2::RIGHT_CENTER,
+            tr("Save"),
+            15.0,
+            Weight::Regular,
+            ink,
+        );
+        let save = Rect::from_min_max(pos2(save.left() - 14.0, cy - 21.5), pos2(save.right() + 14.0, cy + 14.0));
+        painter.set(behind, Shape::rect_filled(save.union(import).union(cancel), 21.5, argb(SHEET_CAPSULE)));
         let mut said = None;
         if tapped(ui, import, "import") {
             said = self.import_font(session);
@@ -945,9 +1045,54 @@ impl TextEditor {
         let Some(info) = self.info.clone() else { return said };
         // the letters chosen's look (what is typed next, with none chosen)
         let chosen = self.chosen_look(session, &info);
+        if tapped(ui, save, "save") {
+            let look = TextPresetLook {
+                run: chosen.clone(),
+                align: info.align,
+                vertical: info.vertical,
+                all_caps: info.all_caps,
+                leading: info.leading,
+            };
+            let preset = presets.save(look);
+            self.preset_chosen = Some(preset.label.clone());
+            said = Some(Said::Notice(tr("Preset saved"), false));
+        }
+        // the presets kept: their dropdown above the cards, one taken onto the letters
+        let kept = presets.list();
+        let row = (!kept.is_empty()).then(|| {
+            let row = Rect::from_min_max(
+                pos2(sheet.left() + 10.0, bar.bottom() + 10.0),
+                pos2(sheet.right() - 10.0, bar.bottom() + 50.0),
+            );
+            painter.rect_filled(row, 20.0, argb(SHEET_CAPSULE));
+            text(
+                &painter,
+                pos2(row.left() + 16.0, row.center().y),
+                Align2::LEFT_CENTER,
+                self.preset_chosen.as_deref().unwrap_or("Preset"),
+                15.0,
+                Weight::Regular,
+                argb(SHEET_INK),
+            );
+            look.icon(ui, &icons::CHEVRON_DOWN, pos2(row.right() - 16.0 - 11.0, row.center().y), 22.0, ink);
+            // the cog beside it: the list kept as its presets are renamed or deleted
+            let gear = Rect::from_center_size(pos2(row.right() - 16.0 - 22.0 - 20.0 - 8.0, row.center().y), vec2(24.0, 24.0));
+            look.icon(ui, &icons::GEAR, gear.center(), 20.0, ink);
+            if tapped(ui, gear, "manage presets") {
+                self.preset_menu = true;
+                self.preset_manage = !self.preset_manage;
+            }
+            if tapped(ui, row, "preset dropdown") {
+                self.preset_menu = !self.preset_menu;
+                if !self.preset_menu {
+                    self.preset_manage = false;
+                }
+            }
+            row
+        });
         // the cards: wide, the four side by side; narrow, Typeface or Design
         let cards = Rect::from_min_max(
-            pos2(sheet.left() + 10.0, bar.bottom()),
+            pos2(sheet.left() + 10.0, row.map_or(bar.bottom(), |row| row.bottom() + 10.0)),
             pos2(sheet.right() - 10.0, sheet.bottom() - if wide { 33.0 } else { 81.0 }),
         );
         let lay = |parts: &[(f32, f32)]| {
@@ -1000,8 +1145,36 @@ impl TextEditor {
                 let colour = if on { Color32::WHITE } else { ink };
                 text(&painter, r.center(), Align2::CENTER_CENTER, label, 13.0, Weight::Regular, colour);
                 if tapped(ui, r, label) {
+                    self.preset_menu = false;
                     self.page = i;
                 }
+            }
+        }
+        // the dropdown, while it is open: a look taken onto the letters, or the presets kept
+        // (renamed and deleted) while the cog asked for that
+        if self.preset_menu
+            && let Some(row) = row
+        {
+            let kept_presets = presets.clone();
+            let kept_for_delete = presets.clone();
+            let mut rename = move |id: String, label: String| {
+                kept_presets.rename(id, label);
+            };
+            let mut delete = move |id: String| kept_for_delete.delete(id);
+            let mut manage = self.preset_manage.then(|| crate::text_presets::Managing {
+                rename: &mut rename,
+                delete: &mut delete,
+            });
+            if crate::text_presets::show_with(
+                ui.ctx(),
+                row,
+                &kept,
+                look,
+                |look| self.take_look(session, &look.look),
+                manage.as_mut(),
+            ) {
+                self.preset_menu = false;
+                self.preset_manage = false;
             }
         }
         said

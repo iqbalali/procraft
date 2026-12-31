@@ -678,6 +678,7 @@ private fun OverTheCanvas(vm: CanvasViewModel, keptClear: Clearance, menuLayer: 
         QuickShapeHandles(vm)
         CopyPastePanel(vm)
         QuickMenu(vm)
+        TextPresetsPanel(vm)
         LayerChoice(vm)
         if (!vm.barsHidden) QuickShapeBar(vm, Modifier.offset(y = Pc.barShown))
         if (vm.opacityLayer != null && !vm.barsHidden) LayerOpacityBar(vm, Modifier.offset(y = Pc.barShown))

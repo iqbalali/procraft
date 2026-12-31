@@ -9,6 +9,7 @@ pub enum QuickAction {
     Guide2d,
     ActualSize,
     AddText,
+    TextPresets,
     AlphaLock,
     AnimationAssist,
     BrushScaling,
@@ -82,11 +83,12 @@ pub enum QuickAction {
 
 /// Each action: the name it is kept under (so a button keeps its action when the label changes),
 /// its label, and whether it is one of the adjustments.
-const ACTIONS: [(QuickAction, &str, &str, bool); 72] = [
+const ACTIONS: [(QuickAction, &str, &str, bool); 73] = [
     (QuickAction::None, "NONE", crate::message!("No Action"), false),
     (QuickAction::Guide2d, "GUIDE_2D", crate::message!("2D Guide visibility"), false),
     (QuickAction::ActualSize, "ACTUAL_SIZE", crate::message!("Actual size"), false),
     (QuickAction::AddText, "ADD_TEXT", crate::message!("Add Text"), false),
+    (QuickAction::TextPresets, "TEXT_PRESETS", crate::message!("Text presets"), false),
     (QuickAction::AlphaLock, "ALPHA_LOCK", crate::message!("Alpha Lock"), false),
     (QuickAction::AnimationAssist, "ANIMATION_ASSIST", crate::message!("Animation Assist"), false),
     (QuickAction::BrushScaling, "BRUSH_SCALING", crate::message!("Brush scaling"), false),

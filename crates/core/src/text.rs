@@ -638,7 +638,6 @@ impl CanvasSession {
         st.revision += 1;
         self.shared.frame(st);
     }
-
 }
 
 impl CanvasSession {
@@ -717,7 +716,6 @@ impl CanvasSession {
     pub(crate) fn text_keep_look(&self, look: LayerText) {
         self.shared.lock().doc.text_style = Some(look);
     }
-
 }
 
 #[uniffi::export]
@@ -750,6 +748,16 @@ impl CanvasSession {
     /// The text layer being edited, if any.
     pub fn editing_text(&self) -> Option<u64> {
         self.shared.lock().text_edit.as_ref().map(|e| e.layer.0)
+    }
+
+    /// The look kept in a preset taken onto text layer `layer` (or the current one): the
+    /// letters' look and the text's own ways, all of it. False when there is no such layer to
+    /// style (there is no artwork, the layer is gone, or it is locked, hidden or no longer text).
+    pub fn text_apply_preset(&self, layer: Option<u64>, look: crate::text_presets::TextPresetLook) -> bool {
+        if self.editing_text().is_some() {
+            return false;
+        }
+        self.text_take_look(layer, crate::text_presets::look_change(&look)).is_some()
     }
 
     /// The side of the text box being edited whose dot is within `reach` window pixels of window

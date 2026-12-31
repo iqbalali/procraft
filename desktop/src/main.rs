@@ -87,6 +87,7 @@ mod stroke_sound;
 mod studio;
 mod system_clipboard;
 mod text;
+mod text_presets;
 mod textures;
 mod timelapse;
 mod tool_header;

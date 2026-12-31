@@ -62,18 +62,23 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
@@ -108,6 +113,11 @@ private const val SIDE_REACH_DP = 20f
 private val DesignTrack get() = if (Pc.light) Color(0xFFE3E3E3) else Color(0xFF5A5A5A)
 private val DesignTick get() = if (Pc.light) Color(0xFFC8C8C8) else Color(0xFF8A8A8A)
 private val SheetInk get() = if (Pc.light) Color.Black else Color.White
+// the presets' dropdown (the pickers' look)
+private val PresetFill = Color(0xFF373737)
+private val PresetRowFill = Color(0xFF2E2E2E)
+private val PresetRowInk = Color(0xFFC5C5C5)
+private val PresetTitleInk = Color(0xFFC4C4C4)
 
 /**
  * Text being edited: its box drawn over the canvas, a hidden field the keyboard types into, and a
@@ -180,6 +190,44 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
     // physical one) it sits at the window's foot, so Edit style is there beneath the selection.
     val reach = rememberKeyboardReach()
     val reachDp = with(androidx.compose.ui.platform.LocalDensity.current) { reach.toDp() }
+    // the style sheet's button, just under the box (the bar above the keyboard has it too)
+    if (!vm.textStyleOpen) {
+        var pillWide by remember { mutableIntStateOf(0) }
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val below = with(density) { 10.dp.toPx() }
+        val pillTall = with(density) { 30.dp.toPx() }
+        // kept above the bar (it rides the keyboard, or stands at the window's foot)
+        val top = (box.bottom + below).coerceAtMost(tall - reach - with(density) { 44.dp.toPx() } - pillTall)
+        Box(
+            Modifier.align(Alignment.TopStart)
+                .offset { IntOffset((box.center.x - pillWide / 2f).roundToInt(), top.roundToInt().coerceAtLeast(0)) }
+                .onSizeChanged { pillWide = it.width }
+                .height(30.dp).clip(RoundedCornerShape(15.dp)).background(KeyboardBar)
+                // its own taps, taken before the canvas's (which would read one outside the box
+                // and end the edit): the touch is taken in the first pass, and none reaches them
+                .pointerInput(vm) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                        down.consume()
+                        var moved = false
+                        while (true) {
+                            val c = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
+                            moved = moved || (c.position - down.position).getDistance() > viewConfiguration.touchSlop
+                            c.consume()
+                            if (!c.pressed) {
+                                if (!moved) vm.openTextStyle()
+                                break
+                            }
+                        }
+                    }
+                }
+                .padding(horizontal = 13.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(tr("Edit style"), color = SheetInk, fontSize = 13.sp)
+        }
+    }
+
     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { covered = it.height }.padding(bottom = reachDp)) {
         if (vm.textStyleOpen) TextStyleSheet(vm, info) else TextBar(vm)
     }
@@ -388,6 +436,7 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
             }
             Spacer(Modifier.weight(1f))
             Row(Modifier.height(43.dp).clip(CircleShape).background(SheetCapsule), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("Save"), color = CapsuleInk, fontSize = 15.sp, modifier = Modifier.clickable { vm.keepTextPreset() }.padding(horizontal = 14.dp))
                 Text(
                     tr("Import"), color = CapsuleInk, fontSize = 15.sp,
                     modifier = Modifier.clickable { importFont.launch(arrayOf("font/ttf", "font/otf", "font/sfnt", "font/collection", "application/font-sfnt", "application/x-font-ttf", "application/x-font-otf", "application/octet-stream")) }.padding(horizontal = 14.dp),
@@ -399,6 +448,8 @@ private fun TextStyleSheet(vm: CanvasViewModel, info: TextInfo) {
                 Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
+        // the presets kept: their dropdown above the cards, one taken onto the letters chosen
+        if (vm.textPresets.isNotEmpty()) PresetDropdown(vm)
         // wide (landscape), the four cards side by side; narrow, Typeface or Design, switched below
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val wide = maxWidth >= WIDE_SHEET
@@ -451,6 +502,116 @@ private fun shownLook(vm: CanvasViewModel, info: TextInfo): TextRunInfo = vm.tex
     baseline = info.baseline, opacity = info.opacity, underline = info.underline, outline = info.outline,
     r = info.r, g = info.g, b = info.b,
 )
+
+/**
+ * The presets kept: a row above the cards showing the one last taken (or Preset), with a cog that
+ * opens the list to rename or delete them; else the list takes one onto the letters chosen, its
+ * ways onto the text.
+ */
+@Composable
+private fun PresetDropdown(vm: CanvasViewModel) {
+    var open by remember { mutableStateOf(false) }
+    var managing by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .height(40.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(SheetCapsule)
+            .clickable { open = !open },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            vm.textPresetChosen ?: tr("Preset"), color = SheetInk, fontSize = 15.sp,
+            modifier = Modifier.padding(start = 16.dp),
+        )
+        Spacer(Modifier.weight(1f))
+        Icon(PcIcons.ChevronDown, tr("Text presets"), tint = CapsuleInk, modifier = Modifier.padding(end = 8.dp).size(22.dp))
+        Icon(
+            PcIcons.Gear, tr("Manage presets"), tint = CapsuleInk,
+            modifier = Modifier.padding(end = 16.dp).size(22.dp).clickable {
+                managing = true
+                open = true
+            },
+        )
+    }
+    if (open) {
+        Popup(
+            alignment = Alignment.TopStart,
+            onDismissRequest = {
+                open = false
+                managing = false
+            },
+            properties = PopupProperties(focusable = true),
+        ) {
+            Column(
+                Modifier
+                    .width(240.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(SheetBar)
+                    .padding(bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    tr(if (managing) "Manage presets" else "Text presets"), color = PresetTitleInk,
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 21.dp, top = 15.dp, bottom = 9.dp),
+                )
+                for (preset in vm.textPresets) {
+                    var renaming by remember(preset.id) { mutableStateOf(false) }
+                    var name by remember(preset.id) { mutableStateOf(preset.label) }
+                    Row(
+                        Modifier
+                            .padding(horizontal = 8.5.dp)
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                            .background(PresetRowFill),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (managing && renaming) {
+                            BasicTextField(
+                                name, { name = it },
+                                singleLine = true,
+                                textStyle = androidx.compose.material3.LocalTextStyle.current.copy(color = PresetRowInk, fontSize = 15.sp),
+                                modifier = Modifier.weight(1f).padding(start = 16.dp),
+                            )
+                            Icon(
+                                PcIcons.DoneTick, tr("Rename"), tint = PresetRowInk,
+                                modifier = Modifier.padding(8.dp).size(22.dp).clickable {
+                                    vm.renameTextPreset(preset.id, name)
+                                    renaming = false
+                                },
+                            )
+                        } else {
+                            Text(
+                                preset.label, color = PresetRowInk, fontSize = 15.sp, maxLines = 1,
+                                modifier = Modifier.weight(1f).padding(start = 16.dp, top = 13.dp, bottom = 13.dp)
+                                    .clickable(enabled = !managing) {
+                                        vm.applyTextPreset(preset)
+                                        open = false
+                                        managing = false
+                                    },
+                            )
+                            if (managing) {
+                                Icon(
+                                    PcIcons.Gear, tr("Rename"), tint = PresetRowInk,
+                                    modifier = Modifier.padding(8.dp).size(20.dp).clickable { renaming = true },
+                                )
+                                Icon(
+                                    PcIcons.Trash, tr("Delete"), tint = PresetRowInk,
+                                    modifier = Modifier.padding(end = 12.dp).size(20.dp).clickable {
+                                        vm.deleteTextPreset(preset.id)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun FontCard(vm: CanvasViewModel, info: TextInfo, modifier: Modifier) {

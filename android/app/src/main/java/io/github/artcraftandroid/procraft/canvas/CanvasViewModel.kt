@@ -64,6 +64,8 @@ import io.github.artcraftandroid.procraft.core.LayerInfo
 import io.github.artcraftandroid.procraft.core.TextAlignment
 import io.github.artcraftandroid.procraft.core.TextHandle
 import io.github.artcraftandroid.procraft.core.TextInfo
+import io.github.artcraftandroid.procraft.core.TextPreset
+import io.github.artcraftandroid.procraft.core.TextPresetLook
 import io.github.artcraftandroid.procraft.core.TextRunInfo
 import io.github.artcraftandroid.procraft.core.TextSide
 import io.github.artcraftandroid.procraft.core.TextStyleChange
@@ -406,6 +408,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val keptColours = io.github.artcraftandroid.procraft.core.KeptColours.shared(File(app.filesDir, "colour").path)
 
+    /**
+     * The looks of text kept by name, in their file as they change: the style sheet's dropdown and
+     * the QuickMenu's Text presets list them, one taken onto text as it is.
+     */
+    private val keptTextPresets = io.github.artcraftandroid.procraft.core.KeptTextPresets.shared(File(app.filesDir, "text-presets.json").path)
+
     init {
         // the colours earlier versions kept in the preferences (as the app went into the background), once
         if (!keptColours.wasKept() && interfacePrefs.contains(KEPT_HUE)) {
@@ -420,6 +428,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         brightness = v
         otherColour = keptColours.mask().toFloatArray()
         secondaryState = secondRgbOf(keptColours.second())
+        // the text presets as they were last left
+        refreshTextPresets()
     }
 
     /** Keeps the brush colour and the masks' for the next start (the core writes them soon, off this thread). */
@@ -5338,6 +5348,26 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The QuickMenu, open around this window point. */
     var quickMenuAt by mutableStateOf<Offset?>(null)
 
+    /** Text presets' picker (the QuickMenu's Text presets), open at this window point for the text
+     * layer chosen under it. */
+    var textPresetsAt by mutableStateOf<Pair<Offset, ULong>?>(null)
+
+    /** The kept looks are listed at [at], to take onto the text layer [id] chosen under the menu. */
+    fun openTextPresets(at: Offset, id: ULong) {
+        refreshTextPresets()
+        textPresetsAt = at to id
+    }
+
+    /** The look picked is taken onto the layer (it was chosen where the menu opened, and is current). */
+    fun applyTextPresetToLayer(preset: TextPreset) {
+        val (_, id) = textPresetsAt ?: return
+        textPresetsAt = null
+        selectLayer(id)
+        if (session?.textApplyPreset(id, preset.look) != true) {
+            showDone(tr("That layer can't be styled."), warning = true)
+        }
+    }
+
     /** The QuickMenu's menus, oldest first: each a name and six buttons, clockwise from the top, each set to an action (a hold changes it). */
     var quickMenus by mutableStateOf(
         io.github.artcraftandroid.procraft.core.quickMenus(interfacePrefs.getString(QUICK_MENUS, null), interfacePrefs.getString(QUICK_MENU, null)),
@@ -5653,6 +5683,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             QuickAction.QUICKSHAPE -> quickShapeLast()
             QuickAction.QUICKSHAPE_ON -> gestures.set(GesturePurpose.QUICKSHAPE, "DRAW_HOLD", !gestures.isOn(GesturePurpose.QUICKSHAPE, "DRAW_HOLD"))
             QuickAction.LAYER_SELECT -> layerSelectAt(at)
+            QuickAction.TEXT_PRESETS -> {
+                val s = session ?: return
+                viewModelScope.launch {
+                    val ids = withContext(Dispatchers.Default) { s.layersAt(at.x, at.y) }
+                    if (session !== s) return@launch
+                    val id = ids.firstOrNull { s.layerText(it) != null }
+                    if (id == null) {
+                        message = tr("No text under there.")
+                    } else {
+                        selectLayer(id)
+                        openTextPresets(at, id)
+                    }
+                }
+            }
             QuickAction.GUIDE2D -> toggleGuideKind(GuideType.GRID)
             QuickAction.GUIDE_ISOMETRIC -> toggleGuideKind(GuideType.ISOMETRIC)
             QuickAction.GUIDE_PERSPECTIVE -> toggleGuideKind(GuideType.PERSPECTIVE)
@@ -6951,10 +6995,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * The look of the letters chosen changed by [change] (theirs alone); with only a caret, the look
-     * of what is typed there next.
+     * of what is typed there next — or all the letters, with [all].
      */
-    fun restyleText(change: TextStyleChange) {
-        val (start, end) = textChosen()
+    fun restyleText(change: TextStyleChange, all: Boolean = false) {
+        val (start, end) = if (all) 0u to textIndexFromUtf16(textField.text, textField.text.length.toUInt()) else textChosen()
         val now = session?.textRestyle(start, end, change) ?: return
         textInfo = now
         renderText()
@@ -6964,11 +7008,78 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The text as it was when the style sheet opened, for its Cancel. */
     private var textBeforeStyle: TextInfo? = null
 
+    /** The looks of text kept by name (the style sheet's dropdown and the QuickMenu's picker list them). */
+    var textPresets by mutableStateOf(emptyList<TextPreset>())
+        private set
+
+    /** The preset last taken onto the letters (its name, shown in the dropdown's row). */
+    var textPresetChosen by mutableStateOf<String?>(null)
+        private set
+
+    private fun refreshTextPresets() {
+        textPresets = keptTextPresets.list()
+    }
+
+    /** The look the style sheet shows is kept as a new preset, named for itself (Preset 1, Preset 2...). */
+    fun keepTextPreset() {
+        val info = textInfo ?: return
+        val run = textLook ?: TextRunInfo(
+            len = 0u, font = info.font, style = info.style, size = info.size, kerning = info.kerning, tracking = info.tracking,
+            baseline = info.baseline, opacity = info.opacity, underline = info.underline, outline = info.outline,
+            r = info.r, g = info.g, b = info.b,
+        )
+        keptTextPresets.save(TextPresetLook(run, info.align, info.vertical, info.allCaps, info.leading))
+        refreshTextPresets()
+        showDone(tr("Preset saved"))
+    }
+
+    /** The preset's look taken onto the letters chosen (or the whole text, with only a caret), its ways onto the text. */
+    fun applyTextPreset(preset: TextPreset) {
+        textInfo ?: return
+        val look = preset.look
+        val run = look.run
+        val (start, end) = textChosen()
+        val all = start == end
+        presetChanges(run).forEach { restyleText(it, all) }
+        changeText {
+            it.copy(align = look.align, vertical = look.vertical, allCaps = look.allCaps, leading = look.leading)
+        }
+        textPresetChosen = preset.label
+    }
+
+    /** The preset whose id is [id] is kept under [label] again; the list is told afresh. */
+    fun renameTextPreset(id: String, label: String) {
+        keptTextPresets.rename(id, label)
+        refreshTextPresets()
+    }
+
+    /** The preset whose id is [id] is gone; the list is told afresh. */
+    fun deleteTextPreset(id: String) {
+        keptTextPresets.delete(id)
+        refreshTextPresets()
+        if (textPresetChosen !in textPresets.map { it.label }) textPresetChosen = null
+    }
+
+    /** Every change that takes a kept look's letters' look onto letters. */
+    private fun presetChanges(run: TextRunInfo): List<TextStyleChange> = listOf(
+        TextStyleChange.Font(run.font),
+        TextStyleChange.Style(run.style),
+        TextStyleChange.Size(run.size),
+        TextStyleChange.Kerning(run.kerning),
+        TextStyleChange.Tracking(run.tracking),
+        TextStyleChange.Baseline(run.baseline),
+        TextStyleChange.Opacity(run.opacity),
+        TextStyleChange.Underline(run.underline),
+        TextStyleChange.Outline(run.outline),
+        TextStyleChange.Colour(run.r, run.g, run.b),
+    )
+
     /** The canvas's dots per inch. */
     fun canvasDpi(): Float = session?.info()?.dpi?.takeIf { it.isFinite() }?.coerceAtLeast(1f) ?: 132f
 
     fun openTextStyle() {
         textBeforeStyle = textInfo
+        refreshTextPresets()
         textStyleOpen = true
     }
 

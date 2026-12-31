@@ -62,6 +62,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
@@ -673,3 +674,52 @@ internal fun ringCentre(x: Dp, y: Dp, width: Dp, height: Dp): Pair<Dp, Dp> =
 
 /** This kept between [low] and [high]; in a window too small for that, halfway between them. */
 internal fun Dp.within(low: Dp, high: Dp): Dp = if (low <= high) coerceIn(low, high) else (low + high) / 2
+
+/**
+ * The kept text presets, listed where the QuickMenu's Text presets was opened: one taken onto the
+ * text layer chosen under the menu (it was made current as the list opened). A tap elsewhere, or a
+ * look taken, closes it.
+ */
+@Composable
+fun BoxScope.TextPresetsPanel(vm: CanvasViewModel) {
+    val open = vm.textPresetsAt ?: return
+    val at = open.first
+    val density = LocalDensity.current
+    val screen = androidx.compose.ui.platform.LocalConfiguration.current
+    val wide = 240.dp
+    val margin = 12.dp
+    val left = with(density) { at.x.toDp() }
+        .coerceIn(margin, (screen.screenWidthDp.dp - wide - margin).coerceAtLeast(margin))
+    val top = with(density) { at.y.toDp() }.coerceAtMost((screen.screenHeightDp.dp - margin).coerceAtLeast(margin))
+    // a tap anywhere outside closes it
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { vm.textPresetsAt = null } })
+    Column(
+        Modifier
+            .align(Alignment.TopStart)
+            .offset(x = left, y = top)
+            .width(wide)
+            .shadow(24.dp, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .background(PickerFill)
+            .pointerInput(Unit) { detectTapGestures { } },
+    ) {
+        Text(
+            tr("Text presets"), color = PickerTitleInk, fontSize = 19.3.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 21.dp, top = 15.dp, bottom = 6.dp),
+        )
+        for (preset in vm.textPresets) {
+            Box(
+                Modifier
+                    .padding(horizontal = 8.5.dp, vertical = 1.5.dp)
+                    .fillMaxWidth()
+                    .clip(CircleShape)
+                    .background(PickerRowFill)
+                    .clickable { vm.applyTextPresetToLayer(preset) }
+                    .padding(horizontal = 16.dp, vertical = 13.dp),
+            ) {
+                Text(preset.label, color = PickerRowInk, fontSize = 15.sp, maxLines = 1)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+}
