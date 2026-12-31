@@ -448,14 +448,26 @@ impl LayerText {
         self
     }
 
-    /// Its look as new text takes it on: the typeface and style, the alignment and whether it
-    /// runs down; nothing else (new text is sized by the screen and coloured by the brush).
+    /// Its look as new text takes it on: every look of it — the typeface and style, its size,
+    /// spacing, raise, opacity, underline and outline, its colour, the alignment and whether it
+    /// runs down — as [`LayerText::remembered`] keeps it (new text without one is sized by the
+    /// screen and coloured by the brush still).
     pub fn look(&self) -> LayerText {
         LayerText {
             font: self.font.clone(),
             style: self.style.clone(),
+            size: self.size,
+            kerning: self.kerning,
+            tracking: self.tracking,
+            leading: self.leading,
+            baseline: self.baseline,
+            opacity: self.opacity,
             align: self.align,
             vertical: self.vertical,
+            underline: self.underline,
+            outline: self.outline,
+            all_caps: self.all_caps,
+            color: self.color,
             ..LayerText::default()
         }
     }

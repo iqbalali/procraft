@@ -202,6 +202,9 @@ interface layers {
     }
 
     %list: func() -> result<list<layer>, error>;
+    /// The layers painted where a point of the screen's is (groups' and masks' own, none of theirs):
+    /// the topmost first. Nothing open, or the point off the canvas: none.
+    at: func(x: f32, y: f32) -> result<list<layer-id>, error>;
     add: func(name: option<string>) -> result<layer-id, error>;
     delete: func(id: layer-id) -> result<_, error>;
     duplicate: func(id: layer-id) -> result<layer-id, error>;
@@ -311,6 +314,80 @@ interface tool {
     /// paint, erase or smudge.
     get: func() -> result<string, error>;
     set: func(tool: string) -> result<_, error>;
+}
+
+/// The styles of text: the look of a text layer's letters (or what a new one starts with), and the
+/// named styles (presets) a plugin keeps for the app to take back onto a text layer.
+interface text-style {
+    use types.{error, layer-id};
+
+    /// The look's fields as they may come in a partial change. `font` and `style` are names;
+    /// `size` a point size; `kerning`, `tracking`, `leading` and `baseline` within -1…1;
+    /// `opacity` within 0…1; `rgb` within 0…0xFFFFFF; `align` one of left, center, right, justify;
+    /// the rest switches. In a `set`, what is absent stays as it is.
+    record style {
+        font: option<string>,
+        style-name: option<string>,
+        size: option<f32>,
+        kerning: option<f32>,
+        tracking: option<f32>,
+        leading: option<f32>,
+        baseline: option<f32>,
+        opacity: option<f32>,
+        align: option<string>,
+        underline: option<bool>,
+        outline: option<bool>,
+        vertical: option<bool>,
+        all-caps: option<bool>,
+        rgb: option<u32>,
+    }
+
+    /// A stretch of unlike letters in a layer whose looks differ: its look, the letters it covers
+    /// and where it begins, its runs from the first.
+    record run {
+        style: style,
+        /// How many letters of the layer's text the stretch takes.
+        length: u32,
+        /// Where in the layer's text the stretch begins (0 the first letter).
+        at: u32,
+    }
+
+    /// A layer's look: its style, and where its stretches differ, `alike` false and the stretches.
+    record look {
+        style: style,
+        alike: bool,
+        runs: option<list<run>>,
+    }
+
+    /// The look of `layer`'s text (its first stretch, and `alike` false with `runs` where its
+    /// stretches differ), or with no `layer` what a new text starts with. Without a style kept
+    /// yet, or no such layer, an error.
+    get: func(layer: option<layer-id>) -> result<look, error>;
+    /// Every stretch of `layer`'s text takes `change` (only what it sets); with no `layer`, the
+    /// look a new text starts with alone. `remember` keeps what results as that new look;
+    /// `select` makes `layer` the current one. One artwork change, one undo step.
+    set: func(layer: option<layer-id>, change: style, remember: option<bool>, select: option<bool>) -> result<_, error>;
+
+    /// A style kept, by its name (`label`), as the plugin keeps it: `id` the plugin's own part.
+    record preset {
+        /// The plugin's id and its own, as one.
+        id: string,
+        label: string,
+        style: style,
+    }
+
+    /// The styles of text this plugin keeps, by their labels.
+    presets-list: func() -> result<list<preset>, error>;
+    /// A style kept under `id`, named `label`: `style` over what a new text starts with, or the
+    /// style of text `layer` when it is one look throughout. One there is replaced. No `layer`,
+    /// the saved-with style remembered.
+    presets-save: func(id: string, label: string, style: option<style>, layer: option<layer-id>) -> result<_, error>;
+    /// A style kept under `id` is forgotten. Not there (or another plugin's), an error.
+    presets-delete: func(id: string) -> result<_, error>;
+    /// The style kept under `id` takes `layer`'s text (none given, the current one): its letters,
+    /// its place and its size stay. `remember` keeps the style as what a new text starts with;
+    /// `select` makes `layer` the current one. One artwork change, one undo step.
+    presets-apply: func(id: string, layer: option<layer-id>, select: option<bool>, remember: option<bool>) -> result<_, error>;
 }
 
 interface ui {

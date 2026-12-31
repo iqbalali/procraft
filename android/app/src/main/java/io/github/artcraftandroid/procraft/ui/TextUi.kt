@@ -176,11 +176,12 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
             keyboard?.show()
         }
     }
-    // the bar rides on the keyboard: put away, it goes with it
+    // the bar rides on the keyboard: put away, it goes with it. Without a keyboard (put away, or a
+    // physical one) it sits at the window's foot, so Edit style is there beneath the selection.
     val reach = rememberKeyboardReach()
     val reachDp = with(androidx.compose.ui.platform.LocalDensity.current) { reach.toDp() }
     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { covered = it.height }.padding(bottom = reachDp)) {
-        if (vm.textStyleOpen) TextStyleSheet(vm, info) else if (reach > 0) TextBar(vm)
+        if (vm.textStyleOpen) TextStyleSheet(vm, info) else TextBar(vm)
     }
 }
 

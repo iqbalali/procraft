@@ -2027,8 +2027,8 @@ impl Interface {
         let plugin_items = self.prefs.plugins.quick_menu_items();
         match self.quick_menu.show(ctx, &mut self.look, session, &mut self.keep_brushes, &plugin_items) {
             Some(crate::quick_menu::Ran::Action(action, at)) => self.run_quick_by_person(ctx, session, action, at),
-            Some(crate::quick_menu::Ran::Plugin { command }) => {
-                self.prefs.plugins.run_plugin_command_name(&command);
+            Some(crate::quick_menu::Ran::Plugin { command, at }) => {
+                self.prefs.plugins.run_plugin_command_at(&command, at.x, at.y);
             }
             // a button set to a brush gives it to the current tool
             Some(crate::quick_menu::Ran::Brush(b)) if session.select_brush_by_id(b.id) => {

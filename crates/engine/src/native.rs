@@ -633,14 +633,29 @@ fn text_look(canvas: &Canvas<'_>, attrs: &Object<'_>) -> LayerText {
         _ => TextAlign::Left,
     };
     let size = attrs.entry("_CFZ").and_then(|e| e.real()).unwrap_or(64.0) as f32;
+    // the look text keeps that the six say nothing of, under keys of our own (the same
+    // [`text_object`] writes); keys that aren't there take the look a new text has
+    let ours = |key: &str| attrs.entry(key).and_then(|e| e.real()).filter(|v| v.is_finite());
+    let own = (ours("PKRed"), ours("PKGreen"), ours("PKBlue"));
+    let count = |key: &str| attrs.entry(key).and_then(|e| e.int()).unwrap_or(0) != 0;
     LayerText {
         font: spaced(family),
         style: if style.is_empty() { "Regular".to_owned() } else { spaced(style) },
         size,
+        kerning: ours("PKKern").unwrap_or(0.0) as f32,
+        tracking: ours("PKTracking").unwrap_or(0.0) as f32,
+        leading: ours("PKLeading").unwrap_or(0.0) as f32,
+        baseline: ours("PKBaselineOffset").unwrap_or(0.0) as f32,
         opacity: color.and_then(|c| c.real("UIAlpha")).unwrap_or(1.0) as f32,
         align,
+        underline: count("PKUnderline"),
+        outline: count("PKOutline"),
+        all_caps: count("PKAllCaps"),
         vertical: attrs.entry("CTVerticalForms").and_then(|e| e.int()).is_some_and(|v| v != 0),
-        color: rgb,
+        color: match own {
+            (Some(r), Some(g), Some(b)) => [r as f32, g as f32, b as f32],
+            _ => rgb,
+        },
         ..LayerText::default()
     }
 }
@@ -1460,13 +1475,46 @@ fn attributed_string(b: &mut Builder, words: &str, t: &LayerText, profile: Profi
     // a collection's numbers are objects of their own, referred to, as every value in one is
     let left_to_right = b.add(Value::Int(0));
     let direction = b.array(vec![left_to_right], false);
-    let keys: Vec<Value> = ["NSParagraphStyle", "CTVerticalForms", "_CFN", "NSColor", "_CFZ", "NSWritingDirection"]
-        .iter()
-        .map(|k| b.string(k))
-        .collect();
     let vertical = b.add(Value::Int(i64::from(t.vertical)));
     let size = b.add(Value::Real(f64::from(t.size)));
-    let values = vec![paragraph, vertical, font, colour, size, direction];
+    let mut keys: Vec<Value> =
+        ["NSParagraphStyle", "CTVerticalForms", "_CFN", "NSColor", "_CFZ", "NSWritingDirection"]
+            .iter()
+            .map(|k| b.string(k))
+            .collect();
+    let mut values = vec![paragraph, vertical, font, colour, size, direction];
+    // what the six say nothing of the look text keeps, as keys of our own ([`text_look`] reads
+    // them back; any other reader of the archive leaves them be)
+    let mut ours = |key: &str, value: Value, keys: &mut Vec<Value>, values: &mut Vec<Value>| {
+        keys.push(b.string(key));
+        values.push(b.add(value));
+    };
+    if t.kerning != 0.0 {
+        ours("PKKern", Value::Real(f64::from(t.kerning)), &mut keys, &mut values);
+    }
+    if t.tracking != 0.0 {
+        ours("PKTracking", Value::Real(f64::from(t.tracking)), &mut keys, &mut values);
+    }
+    if t.leading != 0.0 {
+        ours("PKLeading", Value::Real(f64::from(t.leading)), &mut keys, &mut values);
+    }
+    if t.baseline != 0.0 {
+        ours("PKBaselineOffset", Value::Real(f64::from(t.baseline)), &mut keys, &mut values);
+    }
+    if t.underline {
+        ours("PKUnderline", Value::Int(1), &mut keys, &mut values);
+    }
+    if t.outline {
+        ours("PKOutline", Value::Int(1), &mut keys, &mut values);
+    }
+    if t.all_caps {
+        ours("PKAllCaps", Value::Int(1), &mut keys, &mut values);
+    }
+    // its colour in the document's own profile, as reals (the sRGB one beside is for other readers)
+    let [r, g, bl] = t.color;
+    ours("PKRed", Value::Real(f64::from(r)), &mut keys, &mut values);
+    ours("PKGreen", Value::Real(f64::from(g)), &mut keys, &mut values);
+    ours("PKBlue", Value::Real(f64::from(bl)), &mut keys, &mut values);
     let attributes = b.object(
         &["NSDictionary", "NSObject"],
         vec![("NS.keys", Value::Array(keys)), ("NS.objects", Value::Array(values))],

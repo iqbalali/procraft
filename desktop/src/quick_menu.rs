@@ -84,7 +84,7 @@ enum Tap {
 pub enum Ran {
     Action(QuickAction, Pos2),
     Brush(BrushInfo),
-    Plugin { command: String },
+    Plugin { command: String, at: Pos2 },
 }
 
 pub struct QuickMenu {
@@ -199,7 +199,7 @@ impl QuickMenu {
         let plugin = self.plugin_menus.get(self.shown_menu).and_then(|menu| menu.get(i)).cloned().flatten();
         self.let_go = Some(if let Some((plugin_id, command)) = plugin {
             let _ = plugin_id;
-            Ran::Plugin { command }
+            Ran::Plugin { command, at: opened }
         } else {
             self.slot_brush(session, i).map_or(Ran::Action(action, opened), Ran::Brush)
         });
@@ -395,7 +395,7 @@ impl QuickMenu {
                         .cloned()
                         .flatten()
                     {
-                        Ran::Plugin { command }
+                        Ran::Plugin { command, at }
                     } else {
                         brush.map_or(Ran::Action(action, at), Ran::Brush)
                     });

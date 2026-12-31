@@ -21,6 +21,11 @@ use crate::plugins::{
     PluginAction, PluginColour, PluginControl, PluginFileKind, PluginPlace, PluginSlider, PluginSwitch,
 };
 use crate::{CanvasSession, ToolKind};
+use procraft_engine::document::{LayerKind, LayerText, TextAlign, TextRun};
+use procraft_engine::geom::{IRect, Vec2};
+
+use crate::text::TextLookChange;
+use crate::text_runs::TextStyleChange;
 
 /// What went wrong with a call: a code a plugin can act on, and words for a person.
 #[derive(Clone, Debug, PartialEq)]
@@ -207,6 +212,12 @@ fn opt_number(args: &Value, name: &str) -> Result<Option<f64>, ApiError> {
 
 fn whole(args: &Value, name: &str) -> Result<u64, ApiError> {
     arg(args, name).and_then(Value::as_u64).ok_or_else(|| ApiError::bad(format!("`{name}` must be a whole number")))
+}
+
+fn opt_whole(args: &Value, name: &str) -> Result<Option<u64>, ApiError> {
+    arg(args, name)
+        .map(|v| v.as_u64().ok_or_else(|| ApiError::bad(format!("`{name}` must be a whole number"))))
+        .transpose()
 }
 
 fn flag(args: &Value, name: &str) -> Result<Option<bool>, ApiError> {
@@ -467,6 +478,11 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             // as the person would choose it, so the interface shows it chosen
             run_app_command(state, &format!("tool.{tool}"), &Value::Null)
         }
+        "layers.at" => layers_at(state, &args),
+        "text.style.get" => text_style_get(state, &args),
+        "text.style.set" => text_style_set(state, &args),
+        "text.presets.list" => text_presets_list(state),
+        "text.presets.save" | "text.presets.delete" | "text.presets.apply" => text_presets_change(state, method, &args),
         "ui.menu_item" => ui_menu_item(state, &args),
         "ui.quickmenu_item" => ui_quickmenu_item(state, &args),
         "ui.action_badge" => {
@@ -986,6 +1002,327 @@ fn layers_add(state: &mut HostState, args: &Value) -> Answer {
         session.rename_layer(id, name);
     }
     Ok(json!({ "id": id }))
+}
+
+/// The style of text as plugins say it: `{ "font": "sans-serif", "style": "Bold", "size": 52,
+/// "kerning": 0.0, "tracking": 0.04, "leading": 0.15, "baseline": 0.0, "opacity": 1.0, "align":
+/// "left", "underline": false, "all_caps": false, "vertical": false, "outline": false, "rgb":
+/// 0xRRGGBB }`, every field optional: what is left out stays as it is.
+fn style_changes(style: &Value) -> Result<TextLookChange, ApiError> {
+    let Some(asked) = style.as_object() else { return Err(ApiError::bad("`style` is what to change of the look")) };
+    let mut take = TextLookChange::default();
+    let word = |name: &str| {
+        asked.get(name).filter(|v| !v.is_null()).map(|v| v.as_str().ok_or_else(|| ApiError::bad(format!("`{name}` must be words")))).transpose()
+    };
+    let number = |name: &str, at_least: f64, at_most: f64| -> Result<Option<f32>, ApiError> {
+        let Some(v) = asked.get(name).filter(|v| !v.is_null()) else { return Ok(None) };
+        let n = v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| ApiError::bad(format!("`{name}` must be a number")))?;
+        if !(at_least..=at_most).contains(&n) {
+            return Err(ApiError::bad(format!("`{name}` is {at_least} to {at_most}")));
+        }
+        Ok(Some(n as f32))
+    };
+    let flag = |name: &str| -> Result<Option<bool>, ApiError> {
+        asked.get(name).filter(|v| !v.is_null()).map(|v| v.as_bool().ok_or_else(|| ApiError::bad(format!("`{name}` must be true or false")))).transpose()
+    };
+    if let Some(family) = word("font")? {
+        take.changes.push(TextStyleChange::Font { family: family.to_owned() });
+    }
+    if let Some(name) = word("style")? {
+        take.changes.push(TextStyleChange::Style { name: name.to_owned() });
+    }
+    if let Some(size) = asked.get("size").filter(|v| !v.is_null()) {
+        let size = size
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0 && *n <= 4096.0)
+            .ok_or_else(|| ApiError::bad("`size` is a positive size, 4096.0 at most"))?;
+        take.changes.push(TextStyleChange::Size { size: size as f32 });
+    }
+    if let Some(value) = number("kerning", -1.0, 1.0)? {
+        take.changes.push(TextStyleChange::Kerning { value });
+    }
+    if let Some(value) = number("tracking", -1.0, 1.0)? {
+        take.changes.push(TextStyleChange::Tracking { value });
+    }
+    if let Some(value) = number("baseline", -1.0, 1.0)? {
+        take.changes.push(TextStyleChange::Baseline { value });
+    }
+    if let Some(value) = number("opacity", 0.0, 1.0)? {
+        take.changes.push(TextStyleChange::Opacity { value });
+    }
+    if let Some(rgb) = asked.get("rgb").filter(|v| !v.is_null()) {
+        let rgb = rgb.as_u64().filter(|n| *n <= 0xFF_FFFF).ok_or_else(|| ApiError::bad("`rgb` is 0xRRGGBB"))?;
+        let part = |shift: u64| ((rgb >> shift) & 0xFF) as f32 / 255.0;
+        take.changes.push(TextStyleChange::Colour { r: part(16), g: part(8), b: part(8) });
+    }
+    if let Some(on) = flag("underline")? {
+        take.changes.push(TextStyleChange::Underline { on });
+    }
+    if let Some(on) = flag("outline")? {
+        take.changes.push(TextStyleChange::Outline { on });
+    }
+    take.align = asked.get("align").filter(|v| !v.is_null()).map(|v| match v.as_str() {
+        Some("left") => Ok(TextAlign::Left),
+        Some("center") => Ok(TextAlign::Center),
+        Some("right") => Ok(TextAlign::Right),
+        Some("justify") => Ok(TextAlign::Justify),
+        _ => Err(ApiError::bad("`align` is left, center, right or justify")),
+    }).transpose()?;
+    take.vertical = flag("vertical")?;
+    take.all_caps = flag("all_caps")?;
+    take.leading = number("leading", -1.0, 1.0)?;
+    Ok(take)
+}
+
+/// `style` as an answer says it: every look it has, whatever it is.
+fn text_style_json(style: &LayerText) -> Value {
+    let align = match style.align {
+        TextAlign::Left => "left",
+        TextAlign::Center => "center",
+        TextAlign::Right => "right",
+        TextAlign::Justify => "justify",
+    };
+    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let [r, g, b] = style.color;
+    json!({
+        "font": style.font, "style": style.style, "size": style.size,
+        "kerning": style.kerning, "tracking": style.tracking, "leading": style.leading, "baseline": style.baseline,
+        "opacity": style.opacity, "align": align, "underline": style.underline, "outline": style.outline,
+        "vertical": style.vertical, "all_caps": style.all_caps,
+        "rgb": (byte(r) << 16) | (byte(g) << 8) | byte(b),
+    })
+}
+
+/// One stretch of a text's letters, its look and how many letters it covers.
+fn text_run_json(run: &TextRun) -> Value {
+    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let [r, g, b] = run.color;
+    json!({
+        "len": run.len, "font": run.font, "style": run.style, "size": run.size,
+        "kerning": run.kerning, "tracking": run.tracking, "baseline": run.baseline,
+        "opacity": run.opacity, "underline": run.underline, "outline": run.outline,
+        "rgb": (byte(r) << 16) | (byte(g) << 8) | byte(b),
+    })
+}
+
+/// The layers whose paint is under the canvas point (`x`, `y`), topmost first: each visible layer
+/// painted there. Nothing open (no artwork, or the point off the canvas): an empty list.
+fn layers_at(state: &mut HostState, args: &Value) -> Answer {
+    let (x, y) = (number(args, "x")?, number(args, "y")?);
+    let session = state.reading().ok_or_else(ApiError::no_document)?;
+    let mut shown = Vec::new();
+    let mut st = session.shared.lock();
+    let at = st.view.and_then(|v| v.screen_to_canvas(Vec2::new(x as f32, y as f32)));
+    if let Some(at) = at
+        && at.x >= 0.0
+        && at.y >= 0.0
+        && at.x < st.doc.width() as f32
+        && at.y < st.doc.height() as f32
+    {
+        let one = IRect::new(at.x as i32, at.y as i32, at.x as i32 + 1, at.y as i32 + 1);
+        let layers = st.doc.layers().iter().rev().map(|l| (l.id, l.visible, l.kind)).collect::<Vec<_>>();
+        for (id, visible, kind) in layers {
+            if !visible || matches!(kind, LayerKind::Group | LayerKind::Mask) {
+                continue;
+            }
+            if st.layer_part(id, one).is_some_and(|px| px.len() >= 4 && px[3] > 0) {
+                shown.push(id.0);
+            }
+        }
+    }
+    Ok(json!({ "layers": shown }))
+}
+
+/// The style of the text layer `layer`: its look above (the first stretch's where its stretches
+/// differ, `alike` false then), or with no `layer`, the style a new text starts with.
+fn text_style_get(state: &HostState, args: &Value) -> Answer {
+    let layer = opt_whole(args, "layer")?;
+    let session = state.reading().ok_or_else(ApiError::no_document)?;
+    match session.text_look_of(layer) {
+        Some((look, alike, runs)) => {
+            let mut said = json!({ "style": text_style_json(&look), "alike": alike });
+            if !alike {
+                said["runs"] = json!(runs.iter().map(text_run_json).collect::<Vec<_>>());
+            }
+            Ok(said)
+        }
+        None => match layer {
+            Some(id) => {
+                if session.layers().iter().any(|layer| layer.id == id) {
+                    Err(ApiError::refused("that layer isn't a text layer"))
+                } else {
+                    Err(ApiError::not_found("no such layer"))
+                }
+            }
+            None => Err(ApiError::not_found("no text has been styled yet")),
+        },
+    }
+}
+
+/// Text layer `layer`'s every stretch takes `style` (only what it sets); with no `layer`, the
+/// style a new text starts with alone. `remember` has what results kept as that style; `select`
+/// makes the layer the current one. One artwork change is one undo step.
+fn text_style_set(state: &mut HostState, args: &Value) -> Answer {
+    let layer = opt_whole(args, "layer")?;
+    let style = arg(args, "style").ok_or_else(|| ApiError::bad("`style` is what to change of the look"))?;
+    let take = style_changes(style)?;
+    let remember = flag(args, "remember")?.unwrap_or(false);
+    let select = flag(args, "select")?.unwrap_or(false);
+    let session = state.changing().ok_or_else(ApiError::no_document)?;
+    if let Some(id) = layer
+        && !session.layers().iter().any(|one| one.id == id)
+    {
+        return Err(ApiError::not_found("no such layer"));
+    }
+    let Some(look) = session.text_take_look(layer, take) else {
+        return Err(ApiError::refused("the style couldn't be taken"));
+    };
+    if remember {
+        session.text_keep_look(look);
+    }
+    if select
+        && let Some(id) = layer
+    {
+        session.select_layer(id);
+    }
+    mark(state);
+    Ok(json!({}))
+}
+
+/// Where a plugin's styles of text are kept in its storage: a key of the app's own (`storage.set`
+/// won't take one).
+const TEXT_PRESETS: &str = "app.text_presets";
+
+/// The styles of text this plugin keeps, as its storage has them: by their own ids.
+fn text_presets_kept(state: &HostState) -> Result<Map<String, Value>, ApiError> {
+    let Ok(kept) = state.shared.kept.lock() else { return Err(ApiError::refused("storage is unavailable")) };
+    Ok(kept.storage.get(TEXT_PRESETS).and_then(Value::as_object).cloned().unwrap_or_default())
+}
+
+/// The styles of text this plugin keeps are `presets`.
+fn text_presets_keep(state: &HostState, presets: Map<String, Value>) -> Result<(), ApiError> {
+    let Ok(mut kept) = state.shared.kept.lock() else { return Err(ApiError::refused("storage is unavailable")) };
+    if presets.is_empty() {
+        kept.storage.remove(TEXT_PRESETS);
+    } else {
+        kept.storage.insert(TEXT_PRESETS.to_owned(), Value::Object(presets));
+    }
+    if kept.bytes().len() > MOST_KEPT {
+        return Err(ApiError::new("too_big", "a plugin stores at most 1 MiB"));
+    }
+    Ok(())
+}
+
+/// The styles of text this plugin keeps: each its id (the plugin's and its own, as one), its label
+/// and its style, by their labels.
+fn text_presets_list(state: &HostState) -> Answer {
+    let kept = text_presets_kept(state)?;
+    let mut presets = kept
+        .into_iter()
+        .filter_map(|(id, one)| {
+            let label = one.get("label").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            let style = one.get("style").filter(|s| s.is_object())?;
+            Some((label.to_owned(), json!({ "id": format!("{}.{}", state.shared.id, id), "label": label, "style": style })))
+        })
+        .collect::<Vec<_>>();
+    presets.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(json!({ "presets": presets.into_iter().map(|(_, one)| one).collect::<Vec<_>>() }))
+}
+
+/// A style's own id: `id` as the plugin's and its own (`its.own`), or its own alone. Error: `id`
+/// is another plugin's.
+fn own_preset_id<'a>(state: &HostState, args: &'a Value) -> Result<&'a str, ApiError> {
+    let id = text(args, "id")?;
+    Ok(id.strip_prefix(&format!("{}.", state.shared.id)).unwrap_or(id))
+}
+
+/// A style of text kept under `id`, named `label`: the style `style` asks for over the style a
+/// new text starts with, or the style of the text layer `layer` when it is one look throughout,
+/// or that style where neither is given. A style already there is replaced.
+fn text_preset_save(state: &mut HostState, args: &Value) -> Answer {
+    let id = text(args, "id")?;
+    if !own_name(id) {
+        return Err(ApiError::bad("`id` is lowercase letters and digits, with - and _, beginning with a letter"));
+    }
+    let id = id.to_owned();
+    let label = labelled(args, "label", 60)?;
+    let session = state.reading().ok_or_else(ApiError::no_document)?;
+    let look = match (arg(args, "style"), opt_whole(args, "layer")?) {
+        (Some(style), _) => crate::text::taken_look(session.text_new_look(), &style_changes(style)?),
+        (None, Some(id)) => {
+            let Some((look, alike, _)) = session.text_look_of(Some(id)) else {
+                return Err(ApiError::not_found("no such layer"));
+            };
+            if !alike {
+                return Err(ApiError::refused("that layer's letters have looks of their own; a style kept is one throughout"));
+            }
+            look
+        }
+        (None, None) => session
+            .text_look_of(None)
+            .map(|(look, _, _)| look)
+            .ok_or_else(|| ApiError::not_found("no text has been styled yet"))?,
+    };
+    let mut kept = text_presets_kept(state)?;
+    kept.insert(id, json!({ "label": label, "style": text_style_json(&look) }));
+    text_presets_keep(state, kept)?;
+    Ok(json!({}))
+}
+
+/// The style kept under `id` is gone. Only this plugin's styles: another's, or the app's, isn't.
+fn text_preset_delete(state: &mut HostState, args: &Value) -> Answer {
+    let id = own_preset_id(state, args)?.to_owned();
+    let mut kept = text_presets_kept(state)?;
+    if kept.remove(&id).is_none() {
+        return Err(ApiError::not_found("no such style"));
+    }
+    text_presets_keep(state, kept)?;
+    Ok(json!({ "removed": true }))
+}
+
+/// The style kept under `id` laid on the text layer `layer` (or the current one): `remember` has
+/// what results kept as the style a new text starts with, `select` makes the layer the current
+/// one. One artwork change is one undo step.
+fn text_preset_apply(state: &mut HostState, args: &Value) -> Answer {
+    let id = own_preset_id(state, args)?;
+    let kept = text_presets_kept(state)?;
+    let style = kept.get(id).and_then(|one| one.get("style").filter(|s| s.is_object())).ok_or_else(|| ApiError::not_found("no such style"))?;
+    let take = style_changes(style)?;
+    let layer = match opt_whole(args, "layer")? {
+        Some(id) => id,
+        None => state
+            .reading()
+            .ok_or_else(ApiError::no_document)?
+            .layers()
+            .iter()
+            .find(|one| one.current)
+            .map(|one| one.id)
+            .ok_or_else(|| ApiError::not_found("no layer is current"))?,
+    };
+    let session = state.changing().ok_or_else(ApiError::no_document)?;
+    if !session.layers().iter().any(|one| one.id == layer) {
+        return Err(ApiError::not_found("no such layer"));
+    }
+    let Some(look) = session.text_take_look(Some(layer), take) else {
+        return Err(ApiError::refused("that layer can't be styled"));
+    };
+    if flag(args, "remember")?.unwrap_or(false) {
+        session.text_keep_look(look);
+    }
+    if flag(args, "select")?.unwrap_or(false) {
+        session.select_layer(layer);
+    }
+    mark(state);
+    Ok(json!({}))
+}
+
+fn text_presets_change(state: &mut HostState, method: &str, args: &Value) -> Answer {
+    match method {
+        "text.presets.save" => text_preset_save(state, args),
+        "text.presets.delete" => text_preset_delete(state, args),
+        "text.presets.apply" => text_preset_apply(state, args),
+        _ => unreachable!(),
+    }
 }
 
 /// `change` made to layer `args.id`: an answer of whether it did.
@@ -1844,5 +2181,128 @@ mod tests {
         std::fs::write(dir.join("jane.grid").join("storage.json"), b"{").unwrap();
         assert!(Kept::read(Some(&dir), "jane.grid").storage.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn text_state() -> (crate::plugin_host::HostState, std::sync::Arc<crate::CanvasSession>, std::sync::Arc<crate::plugins::Plugins>) {
+        let plugins = crate::plugins::Plugins::new();
+        let shared = crate::plugin_host::HostShared::new(
+            "jane.text".into(),
+            "1.0.0".into(),
+            None,
+            Arc::downgrade(&plugins),
+            Default::default(),
+        );
+        let state = crate::plugin_host::tests::state_of(shared);
+        let session = crate::tests::session(400, 400).expect("a headless GPU");
+        plugins.take_up_artwork(&session);
+        (state, session, plugins)
+    }
+
+    /// A text layer's pixels, all the canvas's work done first.
+    fn layer_pixels(session: &std::sync::Arc<crate::CanvasSession>, id: u64) -> Vec<u8> {
+        let mut st = session.shared.lock();
+        st.flush();
+        let gpu = st.gpu.clone().unwrap();
+        st.canvas.as_ref().unwrap().read_layer(&gpu, procraft_engine::document::LayerId(id)).unwrap()
+    }
+
+    fn a_layer_with_text(session: &std::sync::Arc<crate::CanvasSession>) -> u64 {
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let hello = crate::text::tests::text("Hello");
+        let id = session.text_begin(None, hello.clone()).unwrap();
+        session.set_text(crate::TextInfo { text: "Hello there".to_owned(), ..hello }).unwrap();
+        assert!(session.draw_text_into_layer());
+        session.text_end(true);
+        id
+    }
+
+    #[test]
+    fn a_style_of_text_is_kept_read_and_taken() {
+        let (mut state, session, _plugins) = text_state();
+        // nothing styled yet
+        assert_eq!(call(&mut state, "text.style.get", json!({})).unwrap_err().code, "not_found");
+        // one kept: its size, colour and spacing, and nothing forgotten
+        call(&mut state, "text.style.set", json!({ "style": { "size": 32.0, "rgb": 0xFF0000, "tracking": 0.05 } })).unwrap();
+        let said = call(&mut state, "text.style.get", json!({})).unwrap();
+        assert_eq!(said["alike"], json!(true));
+        assert_eq!(said["style"]["size"], json!(32.0));
+        assert_eq!(said["style"]["rgb"], json!(0xFF0000));
+        assert!((said["style"]["tracking"].as_f64().unwrap() - 0.05).abs() < 1e-5);
+        // the next new text takes every part of it
+        let next = session.new_text_placed(crate::text::tests::text(""), 400.0, 400.0, 2.0);
+        assert_eq!(next.size, 32.0);
+        assert_eq!(next.tracking, 0.05);
+        assert_eq!((next.r * 255.0).round() as u32, 0xFF);
+        // out of range, or the wrong kind: refused
+        assert_eq!(call(&mut state, "text.style.set", json!({ "style": { "size": 0.0 } })).unwrap_err().code, "bad_arguments");
+        assert_eq!(call(&mut state, "text.style.set", json!({ "style": { "tracking": 2.0 } })).unwrap_err().code, "bad_arguments");
+        assert_eq!(call(&mut state, "text.style.set", json!({ "style": { "rgb": (0xFFFFFF_u32 as f64 + 1.0) } })).unwrap_err().code, "bad_arguments");
+        assert_eq!(call(&mut state, "text.style.set", json!({ "style": { "align": "middle" } })).unwrap_err().code, "bad_arguments");
+    }
+
+    #[test]
+    fn a_text_layer_is_styled_and_read_back() {
+        let (mut state, session, _plugins) = text_state();
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let id = a_layer_with_text(&session);
+        let before = layer_pixels(&session, id);
+        // one part taken, the rest kept, its pixels drawn again
+        call(&mut state, "text.style.set", json!({ "layer": id, "style": { "size": 12.0 } })).unwrap();
+        let said = call(&mut state, "text.style.get", json!({ "layer": id })).unwrap();
+        assert_eq!(said["alike"], json!(true));
+        assert_eq!(said["style"]["size"], json!(12.0));
+        assert_eq!(said["style"]["font"], json!("inter"));
+        assert_ne!(layer_pixels(&session, id), before, "the pixels drawn again");
+        // a layer that isn't text any more: refused
+        let plain = call(&mut state, "layers.add", json!({ "name": "Plain" })).unwrap()["id"].as_u64().unwrap();
+        let err = call(&mut state, "text.style.get", json!({ "layer": plain })).unwrap_err();
+        assert_eq!(err.code, "refused");
+    }
+
+    #[test]
+    fn styles_of_text_are_saved_listed_taken_back_and_deleted() {
+        let (mut state, session, _plugins) = text_state();
+        let id = a_layer_with_text(&session);
+        // saved from the layer, and by its own style
+        call(&mut state, "text.presets.save", json!({ "id": "heading", "label": "Heading", "layer": id })).unwrap();
+        call(&mut state, "text.presets.save", json!({ "id": "small", "label": "Small", "style": { "size": 8.0 } })).unwrap();
+        // taken back onto the layer
+        call(&mut state, "text.presets.apply", json!({ "id": "small", "layer": id })).unwrap();
+        let said = call(&mut state, "text.style.get", json!({ "layer": id })).unwrap();
+        assert_eq!(said["style"]["size"], json!(8.0));
+        // listed, by their labels, their ids the plugin's and their own
+        let listed = call(&mut state, "text.presets.list", json!({})).unwrap();
+        let presets = listed["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0]["label"], json!("Heading"));
+        assert_eq!(presets[0]["id"], json!("jane.text.heading"));
+        assert_eq!(presets[1]["id"], json!("jane.text.small"));
+        // a mixed-run layer without a style of its own: refused
+        // gone; one not there, or another plugin's, isn't
+        assert_eq!(call(&mut state, "text.presets.delete", json!({ "id": "jane.text.small" })).unwrap(), json!({ "removed": true }));
+        assert_eq!(call(&mut state, "text.presets.delete", json!({ "id": "jane.text.small" })).unwrap_err().code, "not_found");
+        assert_eq!(call(&mut state, "text.presets.apply", json!({ "id": "jane.text.small", "layer": id })).unwrap_err().code, "not_found");
+    }
+
+    #[test]
+    fn layers_under_a_point_are_said_topmost_first() {
+        let (mut state, session, _plugins) = text_state();
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let words = crate::text::tests::text("Hi");
+        let id = session.text_begin(None, words).unwrap();
+        session.set_text(crate::TextInfo { text: "Hello there".to_owned(), ..crate::text::tests::text("Hi") }).unwrap();
+        assert!(session.draw_text_into_layer());
+        session.text_end(true);
+        // where a letter is, on the canvas, as the window has it
+        let (wide, _tall) = { let st = session.shared.lock(); (st.doc.width(), st.doc.height()) };
+        let pixels = layer_pixels(&session, id);
+        let at = pixels.chunks(4).enumerate().find(|(_, px)| px[3] > 0).map(|(at, _)| {
+            let (x, y) = ((at as u32 % wide) as f32, (at as u32 / wide) as f32);
+            (x + 0.5, y + 0.5)
+        });
+        let Some((x, y)) = at else { panic!("the text drawn") };
+        assert_eq!(call(&mut state, "layers.at", json!({ "x": x, "y": y })), Ok(json!({ "layers": [id] })));
+        // nowhere painted: none
+        assert_eq!(call(&mut state, "layers.at", json!({ "x": 395.0, "y": 395.0 })).unwrap(), json!({ "layers": [] }));
     }
 }

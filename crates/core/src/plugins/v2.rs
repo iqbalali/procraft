@@ -362,8 +362,7 @@ impl Plugins {
     // ---- what plugins reach
 
     /// The artwork open, the last to take the plugins up.
-    pub(crate) fn open_artwork(&self) -> Option<Arc<crate::CanvasSession>> {
-        self.artwork.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
+    pub(crate) fn open_artwork(&self) -> Option<Arc<crate::CanvasSession>> {        self.artwork.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
     }
 
     /// The app woken to read what plugins changed.
@@ -792,6 +791,18 @@ impl Plugins {
     /// Runs a running plugin's registered command directly.
     pub fn run_plugin_command_name(&self, name: &str) -> bool {
         self.run_plugin_command(name, Value::Null)
+    }
+
+    /// Runs a running plugin's registered command with `args` (the QuickMenu's opening point, its
+    /// buttons' commands).
+    pub fn run_plugin_command_args(&self, name: &str, args: Value) -> bool {
+        self.run_plugin_command(name, args)
+    }
+
+    /// Runs a running plugin's registered command told the point of the screen's it was asked at
+    /// (the QuickMenu's opening point, its buttons' commands).
+    pub fn run_plugin_command_at(&self, name: &str, x: f32, y: f32) -> bool {
+        self.run_plugin_command(name, serde_json::json!({ "x": x, "y": y }))
     }
 
     /// The command `command` (`<id>:<name>`) of a plugin that is on asked from the gallery (a

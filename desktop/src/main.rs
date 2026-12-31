@@ -1420,7 +1420,11 @@ impl App {
             // the New canvas list offers the kinds of artwork the plugins on make
             gallery.kinds = interface.plugins().kinds();
             gallery.plugin_actions = interface.plugins().actions_in(procraft_core::PluginPlace::Gallery);
-            gallery.push_pending = interface.plugins().action_badged("io.github.artcraftandroid.storage-folder.push_gallery");
+            gallery.push_pending = interface
+                .plugins()
+                .actions_in(procraft_core::PluginPlace::Gallery)
+                .iter()
+                .any(|a| a.key.ends_with(".push_gallery") && interface.plugins().action_badged(&a.key));
             asked = gallery.show(ui.ctx(), &mut interface.look, &interface.colours);
             // layers held out of an artwork: held a moment over another, it opens; let go here,
             // they go nowhere

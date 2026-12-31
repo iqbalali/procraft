@@ -105,11 +105,15 @@ const PUSH_GALLERY: &str = "io.github.artcraftandroid.storage-folder.push_galler
 const PULL_GALLERY: &str = "io.github.artcraftandroid.storage-folder.pull_gallery";
 const NOTICE_TIME: Duration = Duration::from_secs(30);
 
+/// A folder-keeping plugin's Push and Pull, whichever plugin keeps the folder (the app's own
+/// storage folder, or another's, by what its gallery action is called).
 fn gallery_action_icon(key: &str) -> Option<&'static icons::Icon> {
-    match key {
-        PULL_GALLERY => Some(&icons::TAB_IMPORT),
-        PUSH_GALLERY => Some(&icons::TAB_SHARE),
-        _ => None,
+    if key.ends_with(".pull_gallery") {
+        Some(&icons::TAB_IMPORT)
+    } else if key.ends_with(".push_gallery") {
+        Some(&icons::TAB_SHARE)
+    } else {
+        None
     }
 }
 
@@ -3722,7 +3726,7 @@ mod tests {
             .collect();
         assert_eq!(gallery_action_icon(&shown.gallery.plugin_actions[0].key).unwrap().name, icons::TAB_IMPORT.name);
         assert_eq!(gallery_action_icon(&shown.gallery.plugin_actions[1].key).unwrap().name, icons::TAB_SHARE.name);
-        assert!(gallery_action_icon("another.plugin.pull_gallery").is_none());
+        assert!(gallery_action_icon("another.plugin.pull_gallery").is_some(), "any folder plugin's Pull");
         shown.size = vec2(1200.0, 900.0);
         shown.whole(Vec::new());
         shown.whole(Vec::new());

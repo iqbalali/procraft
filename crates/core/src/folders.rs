@@ -595,6 +595,7 @@ impl Folders {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(feature = "sync-tests"), allow(dead_code))]
     pub(crate) fn use_maker(&self, maker: Arc<dyn MakesPackages>, timing: Timing) {
         *locked(&self.maker) = maker;
         *locked(&self.timing) = timing;
@@ -751,6 +752,7 @@ impl Folders {
     /// Asks the next `panics` pieces of work to panic, `unguarded` as they were before a panic
     /// was caught: for tests.
     #[cfg(test)]
+    #[cfg_attr(not(feature = "sync-tests"), allow(dead_code))]
     pub(crate) fn panic_next(&self, panics: u32, unguarded: bool) {
         let mut queue = locked(&self.queue);
         queue.panics = panics;
@@ -759,6 +761,7 @@ impl Folders {
 
     /// Waits until no work waits or runs, at most `most`; true if none does.
     #[cfg(test)]
+    #[cfg_attr(not(feature = "sync-tests"), allow(dead_code))]
     pub(crate) fn wait_done(&self, most: Duration) -> bool {
         let until = Instant::now() + most;
         loop {
@@ -1544,5 +1547,5 @@ impl FolderAccess for PlainFolderAccess {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sync-tests"))]
 pub(crate) mod tests;

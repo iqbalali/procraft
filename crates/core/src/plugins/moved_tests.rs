@@ -200,6 +200,64 @@ looks {looks:?}"
     let _ = std::fs::remove_dir_all(&b);
 }
 
+/// The app before `name` moved and the app now, each with it installed (off) in a store of its own.
+pub(super) fn before_and_now(name: &str, version: &str) -> [(Arc<Plugins>, String); 2] {
+    let (a, b) = (store(&format!("{name}-v1")), store(&format!("{name}-v2")));
+    let old = Plugins::with_store(a.clone());
+    assert_eq!(old.install(version_1(name, version)), None);
+    let new = Plugins::with_bundled(b.clone());
+    let id = bundled_id(name);
+    assert_eq!((card(&old, &id).api, card(&new, &id).api), (0, 1), "the app comes with {name} on version 2");
+    [(old, a), (new, b)]
+}
+
+/// The app before with `name` on and `set` done, then the app now with what that kept read back, on
+/// or off first: `check` is asked of it each time, once `name` runs.
+pub(super) fn carried_across(
+    name: &str,
+    version: &str,
+    set: &dyn Fn(&Plugins, &str),
+    check: &dyn Fn(&Arc<Plugins>, &str),
+) {
+    let id = bundled_id(name);
+    let old_file = version_1(name, version);
+    for on_first in [true, false] {
+        let dir = store(&format!("{name}-carry-{on_first}"));
+        let before_files = shipped_with_version_1(name, &old_file);
+        let before = Plugins::shipping(Some(PathBuf::from(&dir)), &as_files(&before_files));
+        assert_eq!(card(&before, &id).api, 0);
+        assert!(before.set_on(id.clone(), true));
+        set(&before, &id);
+        let kept = format!("{:?}", card(&before, &id).controls);
+        let mut lines = before.kept_lines();
+        drop(before);
+        lines.sort_by_key(|l| l.starts_with(&format!("{id}.on")) != on_first);
+        let after = Plugins::with_bundled(dir.clone());
+        read_back(&after, &lines);
+        until("it runs", || after.hooks().v2_host(&id).is_some());
+        settled(&after);
+        let shown = card(&after, &id);
+        assert!(shown.on && shown.api == 1 && shown.problem.is_none(), "{shown:?}");
+        assert_eq!(format!("{:?}", shown.controls), kept, "on first: {on_first}");
+        check(&after, &id);
+        // and kept by the app now as it was by the one before
+        let mut again = after.kept_lines();
+        again.sort();
+        lines.sort();
+        let own = |lines: &[String]| lines.iter().filter(|l| l.starts_with(&id)).cloned().collect::<Vec<_>>();
+        assert_eq!(own(&again), own(&lines));
+        drop(after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+// The storage-folder half of a version 1 plugin carried onto version 2: sync, so it's built and
+// run only with the `sync-tests` feature (it's long, and it goes with the folders' tests).
+#[cfg(all(test, feature = "sync-tests"))]
+mod storage_folder_migration {
+    use super::*;
+
 /// A test's gallery and the folder its Storage folder keeps, with the folder watched and packages
 /// made on the CPU, for the plugins kept in `plugins`.
 struct FolderApp {
@@ -382,56 +440,6 @@ fn storage_folder_on_version_2_goes_on_from_what_its_version_1_file_kept_and_not
     assert!(noted["files"]["Dog.procraft"]["revision"].is_string(), "{noted}");
     drop(after);
 }
-
-/// The app before `name` moved and the app now, each with it installed (off) in a store of its own.
-pub(super) fn before_and_now(name: &str, version: &str) -> [(Arc<Plugins>, String); 2] {
-    let (a, b) = (store(&format!("{name}-v1")), store(&format!("{name}-v2")));
-    let old = Plugins::with_store(a.clone());
-    assert_eq!(old.install(version_1(name, version)), None);
-    let new = Plugins::with_bundled(b.clone());
-    let id = bundled_id(name);
-    assert_eq!((card(&old, &id).api, card(&new, &id).api), (0, 1), "the app comes with {name} on version 2");
-    [(old, a), (new, b)]
-}
-
-/// The app before with `name` on and `set` done, then the app now with what that kept read back, on
-/// or off first: `check` is asked of it each time, once `name` runs.
-pub(super) fn carried_across(
-    name: &str,
-    version: &str,
-    set: &dyn Fn(&Plugins, &str),
-    check: &dyn Fn(&Arc<Plugins>, &str),
-) {
-    let id = bundled_id(name);
-    let old_file = version_1(name, version);
-    for on_first in [true, false] {
-        let dir = store(&format!("{name}-carry-{on_first}"));
-        let before_files = shipped_with_version_1(name, &old_file);
-        let before = Plugins::shipping(Some(PathBuf::from(&dir)), &as_files(&before_files));
-        assert_eq!(card(&before, &id).api, 0);
-        assert!(before.set_on(id.clone(), true));
-        set(&before, &id);
-        let kept = format!("{:?}", card(&before, &id).controls);
-        let mut lines = before.kept_lines();
-        drop(before);
-        lines.sort_by_key(|l| l.starts_with(&format!("{id}.on")) != on_first);
-        let after = Plugins::with_bundled(dir.clone());
-        read_back(&after, &lines);
-        until("it runs", || after.hooks().v2_host(&id).is_some());
-        settled(&after);
-        let shown = card(&after, &id);
-        assert!(shown.on && shown.api == 1 && shown.problem.is_none(), "{shown:?}");
-        assert_eq!(format!("{:?}", shown.controls), kept, "on first: {on_first}");
-        check(&after, &id);
-        // and kept by the app now as it was by the one before
-        let mut again = after.kept_lines();
-        again.sort();
-        lines.sort();
-        let own = |lines: &[String]| lines.iter().filter(|l| l.starts_with(&id)).cloned().collect::<Vec<_>>();
-        assert_eq!(own(&again), own(&lines));
-        drop(after);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 /// A frame `w` by `h` with a square `side` across painted at (`x`, `y`).

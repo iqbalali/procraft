@@ -2258,11 +2258,17 @@ fn problem_words(painter: &Painter, problem: &str, inside: f32) -> crate::look::
     wrapped(painter, problem, 14.0, Weight::Medium, argb(SLIDE_VALUE), inside)
 }
 
-/// How tall what `plugin`'s gear unfolds is: its controls and what it does when tapped, all of it.
+/// A plugin's actions its card shows: the ones it put on its card, not the ones it put elsewhere
+/// (the Canvas tab and so on have their own rows of those).
+fn card_actions(actions: &[procraft_core::PluginAction]) -> impl Iterator<Item = &procraft_core::PluginAction> {
+    actions.iter().filter(|act| act.place == procraft_core::PluginPlace::Card)
+}
+
+/// How tall what `plugin`'s settings unfold is: its controls and what it does when tapped, all of it.
 fn settings_height(painter: &Painter, plugin: &PluginInfo, width: f32, folds: &Folds) -> f32 {
     if plugin.features.is_empty() {
         let controls: f32 = plugin.controls.iter().map(control_height).sum();
-        return controls + plugin.actions.len() as f32 * (1.0 + ROW_HEIGHT);
+        return controls + card_actions(&plugin.actions).count() as f32 * (1.0 + ROW_HEIGHT);
     }
     // its own controls at the top (a folder of the whole plugin's), then each feature
     let top: f32 = plugin.top.iter().map(control_height).sum();
@@ -2276,7 +2282,7 @@ fn settings_height(painter: &Painter, plugin: &PluginInfo, width: f32, folds: &F
 /// How tall what comes under `feature` is, all of it.
 fn under_height(feature: &procraft_core::PluginFeature) -> f32 {
     let rows: f32 = feature.controls.iter().map(control_height).sum();
-    rows + feature.actions.len() as f32 * (1.0 + ROW_HEIGHT)
+    rows + card_actions(&feature.actions).count() as f32 * (1.0 + ROW_HEIGHT)
 }
 
 /// What Restricted mode's card says under its name, on (`on`) or off.
@@ -2427,7 +2433,7 @@ fn plugin_card(
                 y += 1.0;
                 changed |= card_control(ui, &painter, area, &mut y, (g, i), control, plugins, moved, choice, asked);
             }
-            for (a, act) in plugin.actions.iter().enumerate() {
+            for (a, act) in card_actions(&plugin.actions).enumerate() {
                 painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
                 let id = ("plugin action", g, a); // i18n: literal
                 if card_action(ui, &painter, area, y + 1.0, id, &act.label, ink) && acts {
@@ -2464,7 +2470,7 @@ fn plugin_card(
                     let at = (g, (f + 1) * 100 + i);
                     changed |= card_control(ui, &painter, area, &mut y, at, control, plugins, moved, choice, asked);
                 }
-                for (a, act) in under.actions.iter().enumerate() {
+                for (a, act) in card_actions(&under.actions).enumerate() {
                     painter.rect_filled(line(y), 0, argb(ACTIONS_SEPARATOR));
                     let id = ("plugin feature action", g, f, a); // i18n: literal
                     if card_action(ui, &painter, area, y + 1.0, id, &act.label, ink) && acts {

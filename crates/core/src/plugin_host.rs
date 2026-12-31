@@ -488,6 +488,7 @@ impl HostShared {
 
     /// Whether a timer of its waits.
     #[cfg(test)]
+    #[cfg_attr(not(feature = "sync-tests"), allow(dead_code))]
     pub(crate) fn timers_waiting(&self) -> bool {
         !locked(&self.queue).timers.is_empty()
     }
@@ -531,8 +532,7 @@ impl HostShared {
     }
 
     /// The artwork open, if there is one.
-    pub(crate) fn artwork(&self) -> Option<Arc<CanvasSession>> {
-        self.plugins.upgrade()?.open_artwork()
+    pub(crate) fn artwork(&self) -> Option<Arc<CanvasSession>> {        self.plugins.upgrade()?.open_artwork()
     }
 
     /// The interface woken to read what it changed, if it changed anything.
@@ -577,6 +577,7 @@ impl HostState {
     /// layers are numbered alike, so what it read of one layer would be written on the other's.
     fn artwork_open(&self) -> Option<Arc<CanvasSession>> {
         let session = self.shared.artwork()?;
+
         let open = Arc::downgrade(&session);
         let same = self.artwork.borrow_mut().get_or_insert_with(|| open.clone()).ptr_eq(&open);
         same.then_some(session)

@@ -7,6 +7,40 @@ use procraft_engine::document::{Document, LayerId, LayerText, TextAlign, TextRun
 use procraft_engine::geom::{Affine, IRect, Vec2};
 
 use crate::text_runs::{self, TextStyleChange, Typing};
+
+/// What a text's look is asked to change, only what is set: the letters' looks
+/// ([`TextStyleChange`]) and the text's own — its alignment, whether it runs down, every letter
+/// capital, and the space between its lines.
+#[derive(Default)]
+pub(crate) struct TextLookChange {
+    pub(crate) changes: Vec<TextStyleChange>,
+    pub(crate) align: Option<TextAlign>,
+    pub(crate) vertical: Option<bool>,
+    pub(crate) all_caps: Option<bool>,
+    pub(crate) leading: Option<f32>,
+}
+
+/// `take` on the look `look` has: each part of it `take` sets, the rest as it was.
+pub(crate) fn taken_look(mut look: LayerText, take: &TextLookChange) -> LayerText {
+    let mut run = look.run(0);
+    for change in &take.changes {
+        change.apply(&mut run);
+    }
+    look.set_look(&run);
+    if let Some(align) = take.align {
+        look.align = align;
+    }
+    if let Some(vertical) = take.vertical {
+        look.vertical = vertical;
+    }
+    if let Some(all_caps) = take.all_caps {
+        look.all_caps = all_caps;
+    }
+    if let Some(leading) = take.leading {
+        look.leading = leading;
+    }
+    look.sanitized()
+}
 use crate::{CanvasSession, State};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -379,10 +413,16 @@ impl CanvasSession {
         let size = NEW_TEXT_POINTS * per_point;
         let box_width = NEW_TEXT_BOX_POINTS * per_point;
         let mut info = TextInfo { size, width: box_width, x: cx - box_width / 2.0, y: 0.0, ..base };
-        // in the last text's typeface, style, alignment and direction
+        // the last text's look, every part of it kept: its typeface and style, size, spacing,
+        // raise, colour and the rest
         if let Some(style) = self.shared.lock().doc.text_style.clone() {
             let mut look: LayerText = info.into();
-            (look.font, look.style, look.align, look.vertical) = (style.font, style.style, style.align, style.vertical);
+            look.set_look(&style.run(0));
+            look.leading = style.leading;
+            look.all_caps = style.all_caps;
+            look.align = style.align;
+            look.vertical = style.vertical;
+            look = look.sanitized();
             info = TextInfo::from(&look);
         }
         let tall = crate::text_draw::text_box(info.clone()).get(3).copied().unwrap_or(size);
@@ -416,9 +456,11 @@ impl CanvasSession {
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.hold_layer(layer);
         }
-        // all of it chosen as it begins; what is typed takes the colour chosen now
+        // all of it chosen as it begins; a new text's letters take the look it starts with (the
+        // last text's), those of one open take the colour chosen now
         let count = st.doc.layer(layer).and_then(|l| l.text.as_ref()).map_or(0, |t| t.text.chars().count());
-        let typing = Typing { chosen: (0, count), picked: None, colour: Some(st.color) };
+        let look = st.doc.layer(layer).and_then(|l| l.text.as_ref()).map(|t| t.run(0));
+        let typing = Typing { chosen: (0, count), picked: None, colour: look.map(|run| run.color).or(Some(st.color)) };
         st.text_edit =
             Some(TextEdit { layer, before, steps: Vec::new(), undone: Vec::new(), side: None, handle: None, typing });
         // a new layer is clear: its first drawing needn't wipe the rest of it
@@ -597,6 +639,86 @@ impl CanvasSession {
         self.shared.frame(st);
     }
 
+}
+
+impl CanvasSession {
+    /// The look of the text layer `id`: its look above (its first stretch's where the stretches
+    /// differ, `alike` false then), or with no `id`, the style a new text starts with.
+    pub(crate) fn text_look_of(&self, id: Option<u64>) -> Option<(LayerText, bool, Vec<TextRun>)> {
+        let st = self.shared.lock();
+        let text = match id {
+            Some(id) => st.doc.layer(LayerId(id))?.text.clone()?,
+            None => st.doc.text_style.clone()?,
+        };
+        let first = text.run(0);
+        let alike = text.runs.iter().all(|run| run.looks_like(&first));
+        Some((text.look(), alike, if alike { Vec::new() } else { text.runs.clone() }))
+    }
+
+    /// Text layer `id`'s every stretch takes `take` (each stretch keeps the looks `take` doesn't
+    /// set, its stretches kept as they are), its look above with them; with no `id`, the style a
+    /// new text starts with alone. The look that results; none if `id` is a layer no text can be
+    /// styled on (there is none, it is locked, or it isn't text any more).
+    pub(crate) fn text_take_look(&self, id: Option<u64>, take: TextLookChange) -> Option<LayerText> {
+        let Some(id) = id else {
+            // the style a new text starts with, changed by itself
+            let mut guard = self.shared.lock();
+            let st = &mut *guard;
+            let look = taken_look(st.doc.text_style.clone().unwrap_or_default(), &take);
+            st.doc.text_style = Some(look.clone());
+            st.revision += 1;
+            return Some(look);
+        };
+        // as the person restyling it in the editor: the edit begun, the text set, its pixels
+        // drawn again where they changed, and the edit kept as one step
+        let before = self.layer_text(id)?;
+        let look = {
+            let mut text: LayerText = before.clone().into();
+            let mut runs = text.runs();
+            for run in &mut runs {
+                for change in &take.changes {
+                    change.apply(run);
+                }
+            }
+            text.set_runs(runs);
+            if let Some(align) = take.align {
+                text.align = align;
+            }
+            if let Some(vertical) = take.vertical {
+                text.vertical = vertical;
+            }
+            if let Some(all_caps) = take.all_caps {
+                text.all_caps = all_caps;
+            }
+            text.set_look(&text.run(0));
+            let text = text.sanitized();
+            let after = TextInfo::from(&text);
+            if after == before {
+                return Some(text.look());
+            }
+            self.text_begin(Some(id), before)?;
+            self.set_text(after.clone())?;
+            self.draw_text_into_layer();
+            self.text_end(true);
+            text.look()
+        };
+        Some(look)
+    }
+
+    /// The style of text a new one starts with, as it is now (a fresh one where none is kept).
+    pub(crate) fn text_new_look(&self) -> LayerText {
+        self.shared.lock().doc.text_style.clone().unwrap_or_default()
+    }
+
+    /// The style of text a new one starts with is `look`.
+    pub(crate) fn text_keep_look(&self, look: LayerText) {
+        self.shared.lock().doc.text_style = Some(look);
+    }
+
+}
+
+#[uniffi::export]
+impl CanvasSession {
     /// The text layer undo would take back to editing first: the next step undone is a finished
     /// text edit, its layer still text. None while text is being edited.
     pub fn text_undo_layer(&self) -> Option<u64> {

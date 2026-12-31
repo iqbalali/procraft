@@ -739,6 +739,17 @@ pub mod layers {
         call_as("layers.list", &Value::Null)
     }
 
+    /// The layers painted where a point of the screen's is (a group's and a mask's own, none of
+    /// theirs), the topmost first.
+    pub fn at(x: f32, y: f32) -> Result<Vec<LayerId>> {
+        let reply = call("layers.at", &json!({ "x": x, "y": y }))?;
+        reply
+            .get("layers")
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
+            .ok_or_else(|| Error::local("bad_reply", "no layers"))
+    }
+
     /// The current layer, if there is one.
     pub fn current() -> Result<Option<Layer>> {
         Ok(list()?.into_iter().find(|l| l.current))
@@ -794,6 +805,118 @@ pub mod layers {
             map.insert("id".into(), json!(id));
         }
         call("layers.set", &args).map(|_| ())
+    }
+}
+
+/// The styles of text: what a text layer's letters look like (or what a new one starts with), and
+/// the named styles (presets) this plugin keeps.
+pub mod text_style {
+    use super::*;
+    use crate::layers::LayerId;
+
+    /// A look of text, or what to change of it (only what is set, in a `set`).
+    #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+    pub struct Style {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub font: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "style")]
+        pub style_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub size: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kerning: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tracking: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub leading: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub baseline: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub opacity: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub underline: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub outline: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub vertical: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "all_caps")]
+        pub all_caps: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub rgb: Option<u32>,
+    }
+
+    /// A stretch of unlike letters in a layer whose looks differ: its look, the letters it covers
+    /// and where it begins.
+    #[derive(Clone, Debug, serde::Deserialize)]
+    pub struct Run {
+        pub style: Style,
+        /// How many letters of the layer's text the stretch takes.
+        pub length: u32,
+        /// Where in the layer's text the stretch begins (0 the first letter).
+        pub at: u32,
+    }
+
+    /// The look of a text layer's text: its style (its first stretch's where the stretches differ),
+    /// and where they differ, the stretches.
+    #[derive(Clone, Debug, serde::Deserialize)]
+    pub struct Look {
+        pub style: Style,
+        pub alike: bool,
+        #[serde(default)]
+        pub runs: Option<Vec<Run>>,
+    }
+
+    /// The look of `layer`'s text, or with no `layer` what a new text starts with.
+    pub fn get(layer: Option<LayerId>) -> Result<Look> {
+        call_as("text.style.get", &json!({ "layer": layer }))
+    }
+
+    /// Every stretch of `layer`'s text takes `change` (only what it sets); with no `layer`, the
+    /// look a new text starts with alone. `remember` keeps what results as that new look; `select`
+    /// makes `layer` the current one. One artwork change, one undo step.
+    pub fn set(layer: Option<LayerId>, change: &Style, remember: bool, select: bool) -> Result<()> {
+        call("text.style.set", &json!({ "layer": layer, "style": change, "remember": remember, "select": select })).map(|_| ())
+    }
+
+    /// A style kept, by its name (`label`), as the plugin keeps it: `id` the plugin's own part.
+    #[derive(Clone, Debug, serde::Deserialize)]
+    pub struct Preset {
+        /// The plugin's id and its own, as one.
+        pub id: String,
+        pub label: String,
+        pub style: Style,
+    }
+
+    /// The styles of text this plugin keeps, by their labels.
+    pub fn presets_list() -> Result<Vec<Preset>> {
+        Ok(call_as::<serde_json::Value>("text.presets.list", &Value::Null)?
+            .get("presets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|one| serde_json::from_value(one).ok())
+            .collect())
+    }
+
+    /// A style kept under `id`, named `label`: `style` over what a new text starts with, or the
+    /// style of text `layer` when it is one look throughout. One there is replaced.
+    pub fn presets_save(id: &str, label: &str, style: Option<&Style>, layer: Option<LayerId>) -> Result<()> {
+        call("text.presets.save", &json!({ "id": id, "label": label, "style": style, "layer": layer })).map(|_| ())
+    }
+
+    /// A style kept under `id` is forgotten. Not there (or another plugin's), an error.
+    pub fn presets_delete(id: &str) -> Result<()> {
+        call("text.presets.delete", &json!({ "id": id })).map(|_| ())
+    }
+
+    /// The style kept under `id` takes `layer`'s text (none given, the current one): its letters,
+    /// its place and its size stay. `remember` keeps the style as what a new text starts with;
+    /// `select` makes `layer` the current one. One artwork change, one undo step.
+    pub fn presets_apply(id: &str, layer: Option<LayerId>, select: bool, remember: bool) -> Result<()> {
+        call("text.presets.apply", &json!({ "id": id, "layer": layer, "select": select, "remember": remember })).map(|_| ())
     }
 }
 

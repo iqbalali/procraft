@@ -22120,7 +22120,7 @@ fn new_text_is_sized_and_placed_as_it_looks_on_screen() {
     // a point of half the pixels: half as big on the canvas, the same on screen
     let half = s.new_text_placed(text_info("Text"), 2266.0, 1488.0, 1.0);
     assert!((half.size - 64.0).abs() < 1e-3 && (half.width - 488.448).abs() < 1e-3);
-    // a text kept in another typeface: new text starts in it (its size still the screen's)
+    // a text kept in another typeface: new text starts in it (its size remembered too)
     let id = s.text_begin(None, t.clone()).unwrap();
     let serif = crate::TextInfo { font: "serif".to_owned(), style: "Bold".to_owned(), ..t.clone() };
     assert!(s.set_text(serif).is_some());
@@ -22129,6 +22129,30 @@ fn new_text_is_sized_and_placed_as_it_looks_on_screen() {
     let next = s.new_text_placed(text_info("Text"), 2266.0, 1488.0, 2.0);
     assert_eq!((next.font.as_str(), next.style.as_str()), ("serif", "Bold"));
     assert!((next.size - 128.0).abs() < 1e-3);
+}
+
+#[test]
+fn new_text_takes_the_last_text_s_look_whole() {
+    // a text in a size, colour and spacing of its own, ended: the next new text has every part
+    // of its look, not just its typeface and style
+    let s = CanvasSession::new(2266, 1488);
+    let mut small = text_info("");
+    small.size = 40.0;
+    small.width = 200.0;
+    small.r = 0.1;
+    small.tracking = 0.2;
+    s.text_begin(None, small.clone()).unwrap();
+    let put = s.set_text(crate::TextInfo { text: "small".to_owned(), ..small }).unwrap();
+    assert!(put.size - 40.0 < 1e-3, "{put:?}");
+    s.text_end(true);
+    let next = s.new_text_placed(crate::text::tests::text("more"), 2266.0, 1488.0, 2.0);
+    assert!((next.size - 40.0).abs() < 1e-3, "{}", next.size);
+    assert!((next.tracking - 0.2).abs() < 1e-3, "{}", next.tracking);
+    assert!((next.r - 0.1).abs() < 1e-3 && next.g.abs() < 1e-3 && next.b.abs() < 1e-3);
+    // a text with no look remembered yet is still sized by the screen
+    let fresh = CanvasSession::new(2266, 1488);
+    let t = fresh.new_text_placed(text_info("Text"), 2266.0, 1488.0, 2.0);
+    assert!((t.size - 128.0).abs() < 1e-3, "{}", t.size);
 }
 
 #[test]

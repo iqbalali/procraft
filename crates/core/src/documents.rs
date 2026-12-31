@@ -261,6 +261,7 @@ pub(crate) mod brought_hook {
     }
 
     /// What runs, once, on this thread.
+    #[cfg_attr(not(feature = "sync-tests"), allow(dead_code))]
     pub(crate) fn on_brought(hook: Hook) {
         BROUGHT.set(Some(hook));
     }
