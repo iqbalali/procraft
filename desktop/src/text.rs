@@ -1076,10 +1076,10 @@ impl TextEditor {
                 Weight::Regular,
                 argb(SHEET_INK),
             );
-            look.icon(ui, &icons::CHEVRON_DOWN, pos2(row.right() - 16.0 - 11.0, row.center().y), 22.0, ink);
-            // the cog beside it, a list of its own hung from it: the presets kept, renamed and
-            // deleted (the dropdown, while it is open, is put away)
-            let gear = Rect::from_center_size(pos2(row.right() - 16.0 - 22.0 - 20.0 - 8.0, row.center().y), vec2(24.0, 24.0));
+            look.icon(ui, &icons::CHEVRON_DOWN, crate::text_presets::chevron_rect(row).center(), 22.0, ink);
+            // the cog at the row's very end, a list of its own hung from it: the presets kept,
+            // renamed and deleted (the dropdown, while it is open, is put away)
+            let gear = crate::text_presets::gear_rect(row);
             look.icon(ui, &icons::GEAR, gear.center(), 20.0, ink);
             if tapped(ui, gear, "manage presets") {
                 self.preset_manage = !self.preset_manage;

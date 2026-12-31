@@ -29,6 +29,16 @@ pub struct Managing<'a> {
     pub delete: &'a mut dyn FnMut(String),
 }
 
+/// The dropdown's chevron, at the row's end but for the cog beside it.
+pub fn chevron_rect(row: Rect) -> Rect {
+    Rect::from_center_size(egui::pos2(row.right() - 16.0 - 22.0 - 20.0 - 8.0, row.center().y), vec2(22.0, 22.0))
+}
+
+/// The cog, at the row's very end, past the dropdown's chevron.
+pub fn gear_rect(row: Rect) -> Rect {
+    Rect::from_center_size(egui::pos2(row.right() - 16.0 - 12.0, row.center().y), vec2(24.0, 24.0))
+}
+
 /// The list of `looks` hung from the `anchor`'s rect, kept in the window. Whether it is done: a
 /// look was taken, or a tap elsewhere (or Escape) closed it.
 pub fn show(ctx: &egui::Context, anchor: egui::Rect, looks: &[TextPreset], look: &mut Look, mut take: impl FnMut(&TextPreset)) -> bool {
@@ -146,4 +156,116 @@ pub fn show_with(
         return true;
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput};
+
+    fn preset(id: &str, label: &str) -> TextPreset {
+        TextPreset {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            look: procraft_core::TextPresetLook {
+                run: procraft_core::TextRunInfo {
+                    len: 0, font: String::new(), style: String::new(), size: 12.0, kerning: 0.0, tracking: 0.0,
+                    baseline: 0.0, opacity: 1.0, underline: false, outline: false, r: 0.0, g: 0.0, b: 0.0,
+                },
+                align: procraft_core::TextAlignment::Left,
+                vertical: false,
+                all_caps: false,
+                leading: 0.0,
+            },
+        }
+    }
+
+    /// The rects the icons stand at, as the style sheet's row lays them out (a row 300 wide).
+    #[test]
+    fn icons_ordered_dropdown_then_cog() {
+        let row = Rect::from_min_size(egui::pos2(100.0, 100.0), vec2(300.0, 40.0));
+        let (chevron, gear) = (chevron_rect(row), gear_rect(row));
+        // both stand in the row, the chevron first and the cog at its very end
+        assert!(row.contains_rect(chevron) && row.contains_rect(gear));
+        assert!(chevron.right() < gear.left(), "the dropdown's chevron comes before the cog");
+        assert!((row.right() - 16.0 - gear.right()).abs() < 0.01, "the cog ends 16 in from the row's end");
+    }
+
+    /// A preset's row tapped is the preset taken.
+    #[test]
+    fn a_row_tapped_is_taken() {
+        let ctx = egui::Context::default();
+        let looks = [preset("1", "Preset 1"), preset("2", "Preset 2")];
+        let anchor = Rect::from_min_size(egui::pos2(200.0, 300.0), vec2(400.0, 40.0));
+        // where the list hangs and its first row stands, as show hangs them
+        let screen = ctx.content_rect();
+        let height = TITLE + 2.0 * (ROW_HEIGHT + ROW_GAP) + CORNER_CLEAR;
+        let panel = Rect::from_min_size(
+            egui::pos2(anchor.center().x - WIDTH / 2.0, anchor.bottom() + HANG),
+            vec2(WIDTH, height),
+        );
+        let _ = screen;
+        let first = Rect::from_min_size(
+            egui::pos2(panel.left() + ROW_INSET, panel.top() + TITLE + ROW_GAP),
+            vec2(WIDTH - 2.0 * ROW_INSET, ROW_HEIGHT),
+        );
+        let at = first.center();
+        let taken = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let done_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+        let (told, done_log) = (taken.clone(), done_log.clone());
+        let mut look = crate::look::Look::default();
+        let mut frames = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let (told, done_log) = (told.clone(), done_log.clone());
+            let mut out = ctx.run_pass(input, |ctx| {
+                let done = show(ctx, anchor, &looks, &mut look, |preset| *told.borrow_mut() = Some(preset.clone()));
+                done_log.borrow_mut().push(done);
+            });
+            out.textures_delta.clear();
+        };
+        // a first pass for egui's hit-testing to warm up, then over the row, pressed, let go
+        frames(vec![]);
+        frames(vec![Event::PointerMoved(at)]);
+        frames(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        assert!(taken.borrow().is_none(), "nothing taken before the click is let go");
+        frames(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        println!("done log: {:?}", done_log.borrow());
+        assert_eq!(taken.borrow().as_ref().map(|p| p.id.clone()).as_deref(), Some("1"));
+    }
+
+    /// A tap beside the list closes it without taking one.
+    #[test]
+    fn a_tap_beside_closes_it() {
+        let ctx = egui::Context::default();
+        let looks = [preset("1", "Preset 1")];
+        let anchor = Rect::from_min_size(egui::pos2(200.0, 100.0), vec2(400.0, 40.0));
+        let taken = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let told = taken.clone();
+        let mut look = crate::look::Look::default();
+        let mut frames = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let told = told.clone();
+            let mut out = ctx.run_pass(input, |ctx| {
+                let done = show(ctx, anchor, &looks, &mut look, |preset| *told.borrow_mut() = Some(preset.clone()));
+                if done {
+                    assert!(told.borrow().is_none(), "closed without taking one");
+                }
+            });
+            out.textures_delta.clear();
+        };
+        let beside = egui::pos2(60.0, 60.0);
+        frames(vec![]);
+        frames(vec![Event::PointerMoved(beside)]);
+        frames(vec![Event::PointerButton { pos: beside, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        frames(vec![Event::PointerButton { pos: beside, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert!(taken.borrow().is_none());
+    }
 }
