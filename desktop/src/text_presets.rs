@@ -61,11 +61,14 @@ pub fn show_with(
     }
     let screen = ctx.content_rect();
     let height = TITLE + looks.len() as f32 * (ROW_HEIGHT + ROW_GAP) + CORNER_CLEAR;
-    let below = anchor.bottom() + HANG + height <= screen.bottom() - MARGIN;
-    let left = (anchor.center().x - WIDTH / 2.0)
-        .clamp(screen.left() + MARGIN, (screen.right() - WIDTH - MARGIN).max(screen.left() + MARGIN));
-    let top = if below { anchor.bottom() + HANG } else { anchor.top() - HANG - height };
-    let panel = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(WIDTH, height));
+    // as wide as what it hangs from (a dropdown row spans the sheet; a cog is small), at least
+    // WIDTH, and touching it: hanging from its foot, or, when there is no room below, above it
+    let width = anchor.width().max(WIDTH).min(screen.width() - 2.0 * MARGIN);
+    let below = anchor.bottom() + height <= screen.bottom() - MARGIN;
+    let left = (anchor.center().x - width / 2.0)
+        .clamp(screen.left() + MARGIN, (screen.right() - width - MARGIN).max(screen.left() + MARGIN));
+    let top = if below { anchor.bottom() } else { anchor.top() - height };
+    let panel = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
     let mut done = false;
     let mut taken = None;
     // the name being typed (which preset's id, and as it stands), kept between the frames
@@ -82,7 +85,7 @@ pub fn show_with(
             let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 24, spread: 0, ..Default::default() };
             painter.add(shadow.as_shape(panel, 30.0));
             painter.rect_filled(panel, 30.0, argb(SHEET));
-            let header = egui::Rect::from_min_size(panel.min, egui::vec2(WIDTH, TITLE));
+            let header = egui::Rect::from_min_size(panel.min, egui::vec2(width, TITLE));
             text(
                 painter,
                 egui::pos2(header.left() + 21.0, header.top() + 15.0),
@@ -96,7 +99,7 @@ pub fn show_with(
             for (k, preset) in looks.iter().enumerate() {
                 let row = egui::Rect::from_min_size(
                     egui::pos2(header.left() + ROW_INSET, header.bottom() + ROW_GAP + ROW_HEIGHT * k as f32),
-                    egui::vec2(WIDTH - 2.0 * ROW_INSET, ROW_HEIGHT),
+                    egui::vec2(width - 2.0 * ROW_INSET, ROW_HEIGHT),
                 );
                 painter.rect_filled(row, ROW_HEIGHT / 2.0, argb(ROW));
                 if let Some(manage) = &mut manage {
@@ -197,17 +200,16 @@ mod tests {
         let ctx = egui::Context::default();
         let looks = [preset("1", "Preset 1"), preset("2", "Preset 2")];
         let anchor = Rect::from_min_size(egui::pos2(200.0, 300.0), vec2(400.0, 40.0));
-        // where the list hangs and its first row stands, as show hangs them
-        let screen = ctx.content_rect();
-        let height = TITLE + 2.0 * (ROW_HEIGHT + ROW_GAP) + CORNER_CLEAR;
+        // where the list hangs and its first row stands: as wide as the anchor it hangs from,
+        // touching its foot
+        let width = anchor.width().max(WIDTH);
         let panel = Rect::from_min_size(
-            egui::pos2(anchor.center().x - WIDTH / 2.0, anchor.bottom() + HANG),
-            vec2(WIDTH, height),
+            egui::pos2(anchor.center().x - width / 2.0, anchor.bottom()),
+            vec2(width, TITLE + 2.0 * (ROW_HEIGHT + ROW_GAP) + CORNER_CLEAR),
         );
-        let _ = screen;
         let first = Rect::from_min_size(
             egui::pos2(panel.left() + ROW_INSET, panel.top() + TITLE + ROW_GAP),
-            vec2(WIDTH - 2.0 * ROW_INSET, ROW_HEIGHT),
+            vec2(width - 2.0 * ROW_INSET, ROW_HEIGHT),
         );
         let at = first.center();
         let taken = std::rc::Rc::new(std::cell::RefCell::new(None));
