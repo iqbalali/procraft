@@ -690,6 +690,9 @@ impl CanvasSession {
             if let Some(all_caps) = take.all_caps {
                 text.all_caps = all_caps;
             }
+            if let Some(leading) = take.leading {
+                text.leading = leading;
+            }
             text.set_look(&text.run(0));
             let text = text.sanitized();
             let after = TextInfo::from(&text);

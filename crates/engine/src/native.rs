@@ -1681,6 +1681,48 @@ mod tests {
     }
 
     #[test]
+    fn a_package_keeps_the_last_text_style_whole() {
+        let doc = {
+            let mut doc = Document::new(64, 48);
+            doc.text_style = Some(LayerText {
+                font: "Helvetica Neue".to_owned(),
+                style: "Bold".to_owned(),
+                size: 24.0,
+                kerning: 0.25,
+                tracking: -0.5,
+                leading: 0.75,
+                baseline: 0.1,
+                opacity: 0.9,
+                align: TextAlign::Center,
+                underline: true,
+                outline: false,
+                vertical: true,
+                all_caps: true,
+                color: [0.2, 0.4, 0.9],
+                ..LayerText::default()
+            });
+            doc
+        };
+        let back = read(&write(&Export {
+            document: &doc,
+            pixels: &HashMap::new(),
+            composite: &[255; 64 * 48 * 4],
+            thumbnail_png: &[],
+            name: "Styling",
+            author: "",
+            strokes: 0,
+            tracked_seconds: 0.0,
+            seed: 11,
+            time_lapse: None,
+            reference: None,
+            reference_picture: None,
+            turns: 0,
+        }))
+        .unwrap();
+        assert_eq!(back.document.text_style, doc.text_style, "the last style whole, through the archive");
+    }
+
+    #[test]
     fn a_package_keeps_the_window_s_kind_and_place_under_each_other_s_names() {
         let window = ReferenceWindow {
             kind: ReferenceKind::Face,

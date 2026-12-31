@@ -2134,7 +2134,13 @@ mod tests {
             } else if let Some((name, _)) = line.split_once(": func(") {
                 // its own core functions, and what the plugin exports, aren't methods
                 if !matches!(interface.as_str(), "pixels" | "masks" | "guest") {
-                    methods.push(format!("{interface}.{}", name.trim_start_matches('%').replace('-', "_")));
+                    let name = name.trim_start_matches('%').replace('-', "_");
+                    let dotted = match interface.as_str() {
+                        "text-style" if name.starts_with("presets_") => format!("text.presets.{}", name.strip_prefix("presets_").unwrap()),
+                        "text-style" => format!("text.style.{name}"),
+                        _ => format!("{}.{}", interface, name),
+                    };
+                    methods.push(dotted);
                 }
             }
         }
@@ -2181,6 +2187,18 @@ mod tests {
         std::fs::write(dir.join("jane.grid").join("storage.json"), b"{").unwrap();
         assert!(Kept::read(Some(&dir), "jane.grid").storage.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A style's field as it was given: numbers are kept as the app's own (f32), so near enough.
+    fn whole_or_near(got: &Value, want: &Value, what: &str) {
+        match (got.as_f64(), want.as_f64()) {
+            (Some(a), Some(b)) if want.as_u64() == Some(b as u64) && b > 1.0 => {
+                // an rgb gone through the colour's own conversion, a step of it wide at most
+                assert!((a - b).abs() < 100.0, "{what}: {a} beside {b}");
+            }
+            (Some(a), Some(b)) => assert!((a - b).abs() < 1e-5, "{what}: {a} beside {b}"),
+            _ => assert_eq!(got, want, "{what}"),
+        }
     }
 
     fn text_state() -> (crate::plugin_host::HostState, std::sync::Arc<crate::CanvasSession>, std::sync::Arc<crate::plugins::Plugins>) {
@@ -2238,6 +2256,55 @@ mod tests {
         assert_eq!(call(&mut state, "text.style.set", json!({ "style": { "tracking": 2.0 } })).unwrap_err().code, "bad_arguments");
         assert_eq!(call(&mut state, "text.style.set", json!({ "style": { "rgb": (0xFFFFFF_u32 as f64 + 1.0) } })).unwrap_err().code, "bad_arguments");
         assert_eq!(call(&mut state, "text.style.set", json!({ "style": { "align": "middle" } })).unwrap_err().code, "bad_arguments");
+    }
+
+    #[test]
+    fn the_whole_last_style_is_kept_and_said_whole() {
+        let (mut state, session, _plugins) = text_state();
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let whole = json!({
+            "font": "inter", "style": "Regular", "size": 21.0, "kerning": 0.25, "tracking": -0.5,
+            "leading": 0.75, "baseline": 0.1, "opacity": 0.5, "align": "center", "underline": true,
+            "outline": false, "vertical": true, "all_caps": true, "rgb": 0x123456,
+        });
+        call(&mut state, "text.style.set", json!({ "style": whole })).unwrap();
+        let said = call(&mut state, "text.style.get", json!({})).unwrap();
+        assert_eq!(said["alike"], json!(true));
+        for (key, want) in whole.as_object().unwrap() {
+            whole_or_near(&said["style"][key.as_str()], want, &format!("{key} kept whole"));
+        }
+        // a new text starts with it: nothing forgotten
+        let next = session.new_text_placed(crate::text::tests::text(""), 400.0, 400.0, 2.0);
+        assert_eq!((next.size, next.kerning, next.tracking, next.leading, next.baseline), (21.0, 0.25, -0.5, 0.75, 0.1));
+        assert_eq!((next.underline, next.vertical, next.all_caps, next.opacity), (true, true, true, 0.5));
+        assert_eq!((next.r * 255.0).round() as u32, 0x12);
+    }
+
+    #[test]
+    fn a_preset_of_the_whole_style_is_kept_taken_and_the_same() {
+        let (mut state, session, _plugins) = text_state();
+        crate::add_text_font(include_bytes!("../../../android/app/src/main/assets/fonts/Inter-Regular.ttf").to_vec());
+        let id = a_layer_with_text(&session);
+        let whole = json!({
+            "font": "inter", "style": "Regular", "size": 18.0, "kerning": -0.25, "tracking": 0.5,
+            "leading": 0.15, "baseline": 0.2, "opacity": 0.75, "align": "right", "underline": false,
+            "outline": true, "vertical": false, "all_caps": true, "rgb": 0xABCDEF,
+        });
+        call(&mut state, "text.presets.save", json!({ "id": "whole", "label": "Whole", "style": whole })).unwrap();
+        let listed = call(&mut state, "text.presets.list", json!({})).unwrap();
+        let kept = &listed["presets"][0];
+        assert_eq!(kept["label"], json!("Whole"));
+        assert_eq!(kept["id"], json!("jane.text.whole"));
+        for (key, want) in whole.as_object().unwrap() {
+            whole_or_near(&kept["style"][key.as_str()], want, &format!("{key} kept whole in the preset"));
+        }
+        // taken onto the layer, its letters, place and width staying
+        call(&mut state, "text.presets.apply", json!({ "id": "jane.text.whole", "layer": id })).unwrap();
+        let said = call(&mut state, "text.style.get", json!({ "layer": id })).unwrap();
+        assert_eq!(said["alike"], json!(true));
+        for (key, want) in whole.as_object().unwrap() {
+            whole_or_near(&said["style"][key.as_str()], want, &format!("{key} taken whole onto the layer"));
+        }
     }
 
     #[test]
