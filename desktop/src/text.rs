@@ -1059,6 +1059,7 @@ impl TextEditor {
         }
         // the presets kept: their dropdown above the cards, one taken onto the letters
         let was_open = self.preset_menu;
+        let was_manage = self.preset_manage;
         let kept = presets.list();
         let row = (!kept.is_empty()).then(|| {
             let row = Rect::from_min_max(
@@ -1076,24 +1077,23 @@ impl TextEditor {
                 argb(SHEET_INK),
             );
             look.icon(ui, &icons::CHEVRON_DOWN, pos2(row.right() - 16.0 - 11.0, row.center().y), 22.0, ink);
-            // the cog beside it: the list kept as its presets are renamed or deleted
+            // the cog beside it, a list of its own hung from it: the presets kept, renamed and
+            // deleted (the dropdown, while it is open, is put away)
             let gear = Rect::from_center_size(pos2(row.right() - 16.0 - 22.0 - 20.0 - 8.0, row.center().y), vec2(24.0, 24.0));
             look.icon(ui, &icons::GEAR, gear.center(), 20.0, ink);
             if tapped(ui, gear, "manage presets") {
-                self.preset_menu = true;
                 self.preset_manage = !self.preset_manage;
+                self.preset_menu = false;
             }
             if tapped(ui, row, "preset dropdown") {
                 self.preset_menu = !self.preset_menu;
-                if !self.preset_menu {
-                    self.preset_manage = false;
-                }
+                self.preset_manage = false;
             }
-            row
+            (row, gear)
         });
         // the cards: wide, the four side by side; narrow, Typeface or Design
         let cards = Rect::from_min_max(
-            pos2(sheet.left() + 10.0, row.map_or(bar.bottom(), |row| row.bottom() + 10.0)),
+            pos2(sheet.left() + 10.0, row.map_or(bar.bottom(), |row| row.0.bottom() + 10.0)),
             pos2(sheet.right() - 10.0, sheet.bottom() - if wide { 33.0 } else { 81.0 }),
         );
         let lay = |parts: &[(f32, f32)]| {
@@ -1151,32 +1151,31 @@ impl TextEditor {
                 }
             }
         }
-        // the dropdown, while it is open: a look taken onto the letters, or the presets kept
-        // (renamed and deleted) while the cog asked for that. Not the frame it was opened in:
-        // the very click that opened it would land on the list's "beside it" and close it again
-        if self.preset_menu && !(!was_open && self.preset_menu)
-            && let Some(row) = row
-        {
-            let kept_presets = presets.clone();
-            let kept_for_delete = presets.clone();
-            let mut rename = move |id: String, label: String| {
-                kept_presets.rename(id, label);
-            };
-            let mut delete = move |id: String| kept_for_delete.delete(id);
-            let mut manage = self.preset_manage.then(|| crate::text_presets::Managing {
-                rename: &mut rename,
-                delete: &mut delete,
-            });
-            if crate::text_presets::show_with(
-                ui.ctx(),
-                row,
-                &kept,
-                look,
-                |look| self.take_look(session, &look.look),
-                manage.as_mut(),
-            ) {
-                self.preset_menu = false;
-                self.preset_manage = false;
+        // the dropdown while it is open: a look taken onto the letters. Or the cog's list, of its
+        // own hung from the cog, the presets kept (renamed and deleted). Neither the frame it was
+        // opened in: the very click that opened it would land on the list's "beside it" and close
+        // it again
+        let shut = |this: &mut Self| {
+            this.preset_menu = false;
+            this.preset_manage = false;
+        };
+        if let Some((row, gear)) = row {
+            if self.preset_menu && !(!was_open && self.preset_menu)
+                && crate::text_presets::show(ui.ctx(), row, &kept, look, |look| self.take_look(session, &look.look))
+            {
+                shut(self);
+            }
+            if self.preset_manage && !(!was_manage && self.preset_manage) {
+                let kept_presets = presets.clone();
+                let kept_for_delete = presets.clone();
+                let mut rename = move |id: String, label: String| {
+                    kept_presets.rename(id, label);
+                };
+                let mut delete = move |id: String| kept_for_delete.delete(id);
+                let mut manage = crate::text_presets::Managing { rename: &mut rename, delete: &mut delete };
+                if crate::text_presets::show_with(ui.ctx(), gear, &kept, look, |_| {}, Some(&mut manage)) {
+                    shut(self);
+                }
             }
         }
         said

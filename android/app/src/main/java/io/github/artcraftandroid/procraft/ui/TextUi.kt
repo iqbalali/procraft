@@ -504,9 +504,9 @@ private fun shownLook(vm: CanvasViewModel, info: TextInfo): TextRunInfo = vm.tex
 )
 
 /**
- * The presets kept: a row above the cards showing the one last taken (or Preset), with a cog that
- * opens the list to rename or delete them; else the list takes one onto the letters chosen, its
- * ways onto the text.
+ * The presets kept: a row above the cards showing the one last taken (or Preset). Its chevron
+ * opens the list to take one onto the letters chosen; the cog beside it opens a list of its own,
+ * hung from the cog, where each is renamed or deleted.
  */
 @Composable
 private fun PresetDropdown(vm: CanvasViewModel) {
@@ -519,7 +519,7 @@ private fun PresetDropdown(vm: CanvasViewModel) {
             .height(40.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(SheetCapsule)
-            .clickable { open = !open },
+            .clickable { open = !open; managing = false },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -531,80 +531,81 @@ private fun PresetDropdown(vm: CanvasViewModel) {
         Icon(
             PcIcons.Gear, tr("Manage presets"), tint = CapsuleInk,
             modifier = Modifier.padding(end = 16.dp).size(22.dp).clickable {
-                managing = true
-                open = true
+                managing = !managing
+                open = false
             },
         )
     }
-    if (open) {
-        Popup(
-            alignment = Alignment.TopStart,
-            onDismissRequest = {
-                open = false
-                managing = false
-            },
-            properties = PopupProperties(focusable = true),
+    if (open) PresetPopup(vm, managing = false, onDone = { open = false })
+    if (managing) PresetPopup(vm, managing = true, onDone = { managing = false })
+}
+
+/** The list of presets: one taken onto the letters chosen, or, managed, renamed and deleted. */
+@Composable
+private fun PresetPopup(vm: CanvasViewModel, managing: Boolean, onDone: () -> Unit) {
+    Popup(
+        alignment = Alignment.TopStart,
+        onDismissRequest = onDone,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Column(
+            Modifier
+                .width(240.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(SheetBar)
+                .padding(bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Column(
-                Modifier
-                    .width(240.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(SheetBar)
-                    .padding(bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    tr(if (managing) "Manage presets" else "Text presets"), color = PresetTitleInk,
-                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(start = 21.dp, top = 15.dp, bottom = 9.dp),
-                )
-                for (preset in vm.textPresets) {
-                    var renaming by remember(preset.id) { mutableStateOf(false) }
-                    var name by remember(preset.id) { mutableStateOf(preset.label) }
-                    Row(
-                        Modifier
-                            .padding(horizontal = 8.5.dp)
-                            .fillMaxWidth()
-                            .clip(CircleShape)
-                            .background(PresetRowFill),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (managing && renaming) {
-                            BasicTextField(
-                                name, { name = it },
-                                singleLine = true,
-                                textStyle = androidx.compose.material3.LocalTextStyle.current.copy(color = PresetRowInk, fontSize = 15.sp),
-                                modifier = Modifier.weight(1f).padding(start = 16.dp),
+            Text(
+                tr(if (managing) "Manage presets" else "Text presets"), color = PresetTitleInk,
+                fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 21.dp, top = 15.dp, bottom = 9.dp),
+            )
+            for (preset in vm.textPresets) {
+                var renaming by remember(preset.id) { mutableStateOf(false) }
+                var name by remember(preset.id) { mutableStateOf(preset.label) }
+                Row(
+                    Modifier
+                        .padding(horizontal = 8.5.dp)
+                        .fillMaxWidth()
+                        .clip(CircleShape)
+                        .background(PresetRowFill),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (managing && renaming) {
+                        BasicTextField(
+                            name, { name = it },
+                            singleLine = true,
+                            textStyle = androidx.compose.material3.LocalTextStyle.current.copy(color = PresetRowInk, fontSize = 15.sp),
+                            modifier = Modifier.weight(1f).padding(start = 16.dp),
+                        )
+                        Icon(
+                            PcIcons.DoneTick, tr("Rename"), tint = PresetRowInk,
+                            modifier = Modifier.padding(8.dp).size(22.dp).clickable {
+                                vm.renameTextPreset(preset.id, name)
+                                renaming = false
+                            },
+                        )
+                    } else {
+                        Text(
+                            preset.label, color = PresetRowInk, fontSize = 15.sp, maxLines = 1,
+                            modifier = Modifier.weight(1f).padding(start = 16.dp, top = 13.dp, bottom = 13.dp)
+                                .clickable(enabled = !managing) {
+                                    vm.applyTextPreset(preset)
+                                    onDone()
+                                },
+                        )
+                        if (managing) {
+                            Icon(
+                                PcIcons.Gear, tr("Rename"), tint = PresetRowInk,
+                                modifier = Modifier.padding(8.dp).size(20.dp).clickable { renaming = true },
                             )
                             Icon(
-                                PcIcons.DoneTick, tr("Rename"), tint = PresetRowInk,
-                                modifier = Modifier.padding(8.dp).size(22.dp).clickable {
-                                    vm.renameTextPreset(preset.id, name)
-                                    renaming = false
+                                PcIcons.Trash, tr("Delete"), tint = PresetRowInk,
+                                modifier = Modifier.padding(end = 12.dp).size(20.dp).clickable {
+                                    vm.deleteTextPreset(preset.id)
                                 },
                             )
-                        } else {
-                            Text(
-                                preset.label, color = PresetRowInk, fontSize = 15.sp, maxLines = 1,
-                                modifier = Modifier.weight(1f).padding(start = 16.dp, top = 13.dp, bottom = 13.dp)
-                                    .clickable(enabled = !managing) {
-                                        vm.applyTextPreset(preset)
-                                        open = false
-                                        managing = false
-                                    },
-                            )
-                            if (managing) {
-                                Icon(
-                                    PcIcons.Gear, tr("Rename"), tint = PresetRowInk,
-                                    modifier = Modifier.padding(8.dp).size(20.dp).clickable { renaming = true },
-                                )
-                                Icon(
-                                    PcIcons.Trash, tr("Delete"), tint = PresetRowInk,
-                                    modifier = Modifier.padding(end = 12.dp).size(20.dp).clickable {
-                                        vm.deleteTextPreset(preset.id)
-                                    },
-                                )
-                            }
                         }
                     }
                 }
