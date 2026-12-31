@@ -157,6 +157,12 @@ impl State {
     /// Fills the selection on the current layer with the paint colour, as one undo step (run at
     /// once); false if there is nothing selected or the layer can't be filled.
     pub(crate) fn fill_selected(&mut self) -> bool {
+        self.fill_selected_with(self.color)
+    }
+
+    /// Fills the selection on the current layer with `colour`, as one undo step (run at once);
+    /// false if there is nothing selected or the layer can't be filled.
+    pub(crate) fn fill_selected_with(&mut self, colour: [f32; 3]) -> bool {
         let current = self.doc.current();
         if !self.fills_selected(current) {
             return false;
@@ -165,7 +171,7 @@ impl State {
         // only what is selected changes
         let Some(rect) = crate::layer_ops::mask_rect(&mask) else { return false };
         let Some(mut pixels) = self.layer_part(current, rect) else { return false };
-        let [r, g, b] = self.color.map(|c| c.clamp(0.0, 1.0));
+        let [r, g, b] = colour.map(|c| c.clamp(0.0, 1.0));
         let alpha_lock = self.doc.layer(current).is_some_and(|l| l.alpha_lock);
         for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&crate::layer_ops::mask_part(&mask, rect)) {
             let [pr, pg, pb, pa] = px;
@@ -193,6 +199,11 @@ impl State {
     /// and the selection ends, as one undo step (undoing it brings the selection back). False if
     /// nothing is selected or the current layer can't be filled (the selection then stays).
     pub(crate) fn colour_fill_and_end(&mut self) -> bool {
+        self.colour_fill_and_end_with(None)
+    }
+
+    /// The same with `colour` filled where one is given (the paint colour otherwise).
+    pub(crate) fn colour_fill_and_end_with(&mut self, colour: Option<[f32; 3]>) -> bool {
         if self.selection.is_none() {
             return false;
         }
@@ -201,7 +212,7 @@ impl State {
         self.flush();
         let steps = |st: &State| st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
         let before = steps(self);
-        if !self.fill_selected() {
+        if !self.fill_selected_with(colour.unwrap_or(self.color)) {
             return false;
         }
         let made = self.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step).filter(|_| steps(self) > before);
@@ -510,6 +521,24 @@ impl CanvasSession {
         st.feather_base = None;
         st.record_selection(before, crate::message!("clear selection"));
         self.shared.frame(st);
+    }
+
+    /// Fills what is selected on the current layer with `colour` (0xRRGGBB; the paint colour where
+    /// none is given) and lets go of the selection, as Color Fill does as the tool closes: one
+    /// undo step, undoing it brings the selection back. False if nothing is selected or the layer
+    /// can't be filled (the selection then stays).
+    pub fn fill_selection_taking(&self, colour: Option<u64>) -> bool {
+        let colour = colour.map(|rgb| {
+            let part = |shift: u64| ((rgb >> shift) & 0xFF) as f32 / 255.0;
+            [part(16), part(8), part(0)]
+        });
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let filled = st.colour_fill_and_end_with(colour);
+        if filled {
+            self.shared.frame(st);
+        }
+        filled
     }
 
     pub fn has_selection(&self) -> bool {

@@ -598,9 +598,11 @@ pub(crate) fn button_tip(ctx: &egui::Context, roomy: f32, index: usize, count: u
 }
 
 /// A toolbar button: its icon, name and icon size; lit while its popover is open; greyed when it
-/// can't be used yet.
+/// can't be used yet. Its icon may be the app's own, or a plugin's path data on the icons'
+/// 24-unit grid (`path`).
 pub(crate) struct Button<'a> {
     icon: &'a Icon,
+    path: Option<&'a str>,
     label: &'a str,
     size: f32,
     active: bool,
@@ -610,7 +612,12 @@ pub(crate) struct Button<'a> {
 
 impl<'a> Button<'a> {
     pub(crate) fn new(icon: &'a Icon, label: &'a str, size: f32) -> Button<'a> {
-        Button { icon, label, size, active: false, enabled: true, holds: false }
+        Button { icon, path: None, label, size, active: false, enabled: true, holds: false }
+    }
+
+    /// A button drawn from a plugin's path data (the app's plugins icon where it gave none).
+    pub(crate) fn path(path: Option<&'a str>, label: &'a str, size: f32) -> Button<'a> {
+        Button { icon: &crate::icons::TAB_PLUGINS, path, label, size, active: false, enabled: true, holds: false }
     }
 
     pub(crate) fn active(self, active: bool) -> Button<'a> {
@@ -813,7 +820,13 @@ fn toolbar_button(
         argb(BUTTON_TEXT)
     };
     let ink = if b.enabled { argb(BUTTON_TEXT) } else { argb(BUTTON_DIMMED) };
-    look.icon(ui, b.icon, pos2(rect.center().x, rect.top() + 30.0), b.size * icon_scale, tint);
+    let centre = pos2(rect.center().x, rect.top() + 30.0);
+    let wide = b.size * icon_scale;
+    match b.path {
+        // a plugin's own: path data on the icons' 24-unit grid, filled even-odd
+        Some(path) => look.path_icon(ui, path, Rect::from_center_size(centre, vec2(wide, wide)), tint),
+        None => look.icon(ui, b.icon, centre, wide, tint),
+    }
     if let Some((size, room)) = name {
         let at = pos2(rect.center().x, rect.top() + 50.0);
         crate::look::text_in(ui.painter(), at, Align2::CENTER_CENTER, b.label, size, Weight::Regular, ink, room);

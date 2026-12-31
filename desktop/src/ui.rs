@@ -1287,11 +1287,15 @@ impl Interface {
             &ctx,
             Some((procraft_core::LayoutPiece::Selection, self.bottom_at(&ctx, procraft_core::LayoutPiece::Selection))),
         );
-        let selection = self.selection.show(&ctx, &mut self.look, session, bar_bottom, self.model);
+        let selection = self.selection.show(&ctx, &mut self.look, session, bar_bottom, self.model, &self.prefs.plugins);
         crate::panel::drawing_bottom(&ctx, None);
         if let Some(on) = selection {
             self.prefs.selection_x_ray = on;
             self.prefs.keep();
+        }
+        // a plugin's fill tapped beside Color Fill: run as the plugins' actions run
+        if let Some(key) = self.selection.run_action.take() {
+            self.run_plugin_action(&ctx, session, key);
         }
         // Color Fill is kept between launches
         if self.selection.color_fill() != self.prefs.selection_color_fill {

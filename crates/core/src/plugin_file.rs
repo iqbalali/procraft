@@ -1560,7 +1560,7 @@ pub(crate) fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
             None => crate::plugins::PluginPlace::Card,
             Some(name) => crate::plugins::PluginPlace::named(name).ok_or(Refusal::Newer)?,
         };
-        actions.push(crate::plugins::PluginAction { key: format!("{id}.{}", a.key), label: a.label, place });
+        actions.push(crate::plugins::PluginAction { key: format!("{id}.{}", a.key), label: a.label, place, icon: None });
     }
     Ok(Manifest {
         id,
@@ -3399,6 +3399,7 @@ pub(crate) mod tests {
             key: "org.example.plugin.grid".to_owned(),
             label: "Add a grid layer".to_owned(),
             place: crate::plugins::PluginPlace::Card,
+            icon: None,
         };
         assert_eq!(package.manifest.actions, [grid]);
         assert_eq!(package.manifest.permissions, [crate::plugin_commands::PluginPermission::ArtworkWrite]);

@@ -1089,6 +1089,9 @@ pub mod ui {
         Pen,
         /// In the gallery, beside the app's own rows.
         Gallery,
+        /// The selection tool's options bar, next to Color Fill: a fill of what is selected, run
+        /// while the tool is open.
+        Selection,
     }
 
     impl Place {
@@ -1102,6 +1105,7 @@ pub mod ui {
                 Place::Frame => "frame",
                 Place::Pen => "pen",
                 Place::Gallery => "gallery",
+                Place::Selection => "selection",
             }
         }
     }
@@ -1109,6 +1113,13 @@ pub mod ui {
     /// A row at `place` that runs `command` (one of this plugin's names, or an app command).
     pub fn menu_item(id: &str, label: &str, command: &str, place: Place) -> Result<()> {
         let args = json!({ "id": id, "label": label, "command": command, "place": place.name() });
+        call("ui.menu_item", &args).map(|_| ())
+    }
+
+    /// The same, drawn from `icon` where the place shows one: path data on the interface icons'
+    /// 24-unit grid (0 to 24 each way), filled even-odd.
+    pub fn menu_item_icon(id: &str, label: &str, command: &str, place: Place, icon: &str) -> Result<()> {
+        let args = json!({ "id": id, "label": label, "command": command, "place": place.name(), "icon": icon });
         call("ui.menu_item", &args).map(|_| ())
     }
 

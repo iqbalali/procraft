@@ -65,6 +65,10 @@ pub struct Selection {
     /// A kept selection's row being slid (which, and how far), and the one slid open.
     saved_drag: Option<(u32, f32)>,
     saved_open: Option<u32>,
+    /// How many plugins' rows sat beside Color Fill as the toolbar was drawn (the popovers point
+    /// by it); and one tapped, for the interface to run.
+    plugin_count: usize,
+    pub run_action: Option<String>,
 }
 
 impl Selection {
@@ -98,6 +102,8 @@ impl Default for Selection {
             pictures: HashMap::new(),
             saved_drag: None,
             saved_open: None,
+            plugin_count: 0,
+            run_action: None,
         }
     }
 }
@@ -213,7 +219,8 @@ impl Selection {
     }
 
     /// Draws what shows while selecting and the toolbar with its popover (on a `model`, with
-    /// X-Ray); does what was asked. Returns X-Ray as it is when it was turned on or off.
+    /// X-Ray); does what was asked. Returns X-Ray as it is when it was turned on or off; a plugin
+    /// action tapped is left in `run_action` for the interface to run.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -221,6 +228,7 @@ impl Selection {
         session: &CanvasSession,
         bar_top: f32,
         model: bool,
+        plugins: &procraft_core::Plugins,
     ) -> Option<bool> {
         if !self.on {
             self.taken.clear();
@@ -264,6 +272,14 @@ impl Selection {
                 .enabled(has || drawing),
             Button::new(&icons::COLOR_FILL, tr("Color Fill"), 37.0).active(self.color_fill),
         ];
+        // the plugins' fills beside Color Fill, drawn from each one's own path data
+        let plugin_actions: Vec<procraft_core::PluginAction> = plugins.actions_in(procraft_core::PluginPlace::SelectionTool);
+        self.plugin_count = plugin_actions.len();
+        for action in &plugin_actions {
+            buttons.push(Button::path(action.icon.as_deref(), action.label.as_str(), 44.0));
+        }
+        // a plugin's action, tapped: run by the interface, where the popovers keep their places
+        let plugin_keys: Vec<String> = plugin_actions.iter().map(|a| a.key.clone()).collect();
         // on a model: a selection reaches every surface under it
         if model {
             buttons.push(Button::new(&icons::X_RAY, tr("X-Ray"), 44.0).active(session.selection_x_ray()));
@@ -299,7 +315,11 @@ impl Selection {
                 self.color_fill = !self.color_fill;
                 self.look(session);
             }
-            Some(Tapped::Button(7)) if model => {
+            // a plugin's fill beside Color Fill: run by the interface
+            Some(Tapped::Button(i)) if i >= 7 && i < 7 + self.plugin_count => {
+                self.run_action = plugin_keys.get(i - 7).cloned();
+            }
+            Some(Tapped::Button(i)) if model && i == 7 + self.plugin_count => {
                 let on = !session.selection_x_ray();
                 session.set_selection_x_ray(on);
                 x_ray_set = Some(on);
@@ -357,7 +377,7 @@ impl Selection {
             return;
         }
         let index = if self.popup == Popup::Feather { 4 } else { 5 };
-        let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, 8);
+        let (tip_x, tip_y) = button_tip(ctx, BUTTON_ROOMY, index, 8 + self.plugin_count);
         let width = if self.popup == Popup::Feather { FEATHER_WIDTH } else { MENU_WIDTH };
         let height = if self.popup == Popup::Feather { 40.0 + 4.0 + 59.0 + 16.0 } else { 40.0 + 8.0 + 172.0 } + 20.0;
         let screen = ctx.content_rect();

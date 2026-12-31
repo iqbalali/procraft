@@ -152,7 +152,7 @@ impl Kept {
             let short = field(item, "key").filter(|key| valid_key(key))?;
             let label = field(item, "label").filter(|label| !label.is_empty())?;
             let place = PluginPlace::named(&field(item, "place")?)?;
-            Some(PluginAction { key: format!("{id}.{short}"), label, place })
+            Some(PluginAction { key: format!("{id}.{short}"), label, place, icon: field(item, "icon") })
         };
         self.items.iter().filter_map(action).collect()
     }
@@ -363,6 +363,20 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
         }
         "selection.invert" => {
             state.changing().ok_or_else(ApiError::no_document)?.select_invert();
+            Ok(json!({}))
+        }
+        "fill.selection" => {
+            // what is filled: the paint colour where no `colour` is given
+            let colour = match opt_whole(&args, "colour")? {
+                None => None,
+                Some(rgb) if rgb <= 0xFF_FFFF => Some(rgb),
+                Some(_) => return Err(ApiError::bad("`colour` is 0xRRGGBB")),
+            };
+            let session = state.changing().ok_or_else(ApiError::no_document)?;
+            if !session.fill_selection_taking(colour) {
+                return Err(ApiError::refused("nothing is selected, or the layer can't be filled"));
+            }
+            mark(state);
             Ok(json!({}))
         }
         "brush.get" => {
@@ -1417,6 +1431,14 @@ fn ui_menu_item(state: &HostState, args: &Value) -> Answer {
         None => PluginPlace::Card,
         Some(name) => PluginPlace::named(name).ok_or_else(|| ApiError::bad(format!("no place `{name}`")))?,
     };
+    // an icon drawn on the interface icons' 24-unit grid, filled even-odd, where the place shows
+    // one (a toolbar button's, say)
+    let icon = match opt_text(args, "icon")? {
+        None => None,
+        Some(icon) => Some(crate::plugin_icon::icon_path(&icon).ok_or_else(|| {
+            ApiError::bad("`icon` is path data on the icons' 24-unit grid (0 to 24 each way)")
+        })?),
+    };
     let key = format!("{}.{id}", state.shared.id);
     // its own command by its name alone, or anyone's by its whole name
     let command = if command.contains(':') || crate::commands::is_app_command(command) {
@@ -1426,7 +1448,7 @@ fn ui_menu_item(state: &HostState, args: &Value) -> Answer {
     };
     {
         let mut registry = state.shared.registry();
-        let item = MenuItem { action: PluginAction { key: key.clone(), label, place }, command };
+        let item = MenuItem { action: PluginAction { key: key.clone(), label, place, icon }, command };
         match registry.menu_items.iter_mut().find(|m| m.action.key == key) {
             Some(was) => *was = item,
             None => registry.menu_items.push(item),
@@ -1786,7 +1808,13 @@ pub(crate) fn set_starting_setting(shared: &HostShared, key: &str, value: &Value
 /// The menu items plugin `shared` has now that it has started, kept for its card while it is off.
 pub(crate) fn keep_items(shared: &HostShared) {
     let short = |key: &str| key.rsplit('.').next().unwrap_or_default().to_owned();
-    let item = |a: &PluginAction| json!({ "key": short(&a.key), "label": a.label, "place": a.place.name() });
+    let item = |a: &PluginAction| {
+        let mut one = json!({ "key": short(&a.key), "label": a.label, "place": a.place.name() });
+        if let Some(icon) = &a.icon {
+            one["icon"] = json!(icon);
+        }
+        one
+    };
     let items: Vec<Value> = shared.registry().menu_items.iter().take(MOST_ITEMS).map(|m| item(&m.action)).collect();
     if let Ok(mut kept) = shared.kept.lock()
         && kept.items != items
@@ -2371,5 +2399,71 @@ mod tests {
         assert_eq!(call(&mut state, "layers.at", json!({ "x": x, "y": y })), Ok(json!({ "layers": [id] })));
         // nowhere painted: none
         assert_eq!(call(&mut state, "layers.at", json!({ "x": 395.0, "y": 395.0 })).unwrap(), json!({ "layers": [] }));
+    }
+
+    #[test]
+    fn fill_selection_fills_the_selected_layer_and_ends_the_selection() {
+        let (mut state, session, _plugins) = text_state();
+        let layer = |id: u64| {
+            let pixels = layer_pixels(&session, id);
+            let (wide, _) = { let st = session.shared.lock(); (st.doc.width(), st.doc.height()) };
+            let at = ((6 * wide + 6) * 4) as usize;
+            pixels[at..at + 3].to_vec()
+        };
+        // nothing selected: refused
+        assert_eq!(call(&mut state, "fill.selection", json!({})).unwrap_err().code, "refused");
+        // a layer with a rectangle selected, filled white
+        let id = call(&mut state, "layers.add", json!({})).unwrap()["id"].as_u64().unwrap();
+        call(&mut state, "layers.select", json!({ "id": id })).unwrap();
+        call(&mut state, "selection.set_rect", json!({ "x": 2, "y": 2, "w": 10, "h": 10 })).unwrap();
+        call(&mut state, "fill.selection", json!({ "colour": 0xFFFFFF })).unwrap();
+        assert_eq!(layer(id), vec![255, 255, 255], "white inside the selection");
+        // the selection ended with the fill, as Color Fill ends it
+        assert_eq!(call(&mut state, "selection.get", json!({})).unwrap()["active"], json!(false));
+        // the paint colour where none is given: red set, red filled
+        call(&mut state, "colour.set", json!({ "rgb": 0xFF0000 })).unwrap();
+        call(&mut state, "selection.set_rect", json!({ "x": 2, "y": 2, "w": 10, "h": 10 })).unwrap();
+        call(&mut state, "fill.selection", json!({})).unwrap();
+        assert_eq!(layer(id), vec![255, 0, 0], "red inside the selection");
+        // a whole colour too big is refused
+        assert_eq!(call(&mut state, "fill.selection", json!({ "colour": 0x1FF_FFFF })).unwrap_err().code, "bad_arguments");
+    }
+
+    #[test]
+    fn a_menu_item_has_a_place_an_icon_is_checked_and_kept() {
+        let (mut state, _session, _plugins) = text_state();
+        // an icon of its own, in a place of the app's own
+        call(&mut state, "ui.menu_item", json!({
+            "id": "white_out", "label": "White-out", "command": "white-out",
+            "place": "selection", "icon": "M0 0h24v24H0z",
+        }))
+        .unwrap();
+        let (place, icon) = {
+            let registry = state.shared.registry();
+            let item = registry.menu_items.iter().find(|m| m.action.key == "jane.text.white_out").unwrap();
+            (item.action.place, item.action.icon.clone())
+        };
+        assert_eq!(place, crate::plugins::PluginPlace::SelectionTool);
+        assert_eq!(icon.as_deref(), Some("M0 0L24 0L24 24L0 24Z"), "the icon kept as it is written by the app");
+        // no icon, none kept; a place this app doesn't have is refused
+        call(&mut state, "ui.menu_item", json!({ "id": "plain", "label": "Plain", "command": "plain" })).unwrap();
+        let icon = {
+            let registry = state.shared.registry();
+            registry.menu_items.iter().find(|m| m.action.key == "jane.text.plain").unwrap().action.icon.clone()
+        };
+        assert_eq!(icon, None);
+        assert_eq!(
+            call(&mut state, "ui.menu_item", json!({ "id": "far", "label": "Far", "command": "far", "place": "nowhere" }))
+                .unwrap_err()
+                .code,
+            "bad_arguments"
+        );
+        // an icon that doesn't hold up is refused
+        assert_eq!(
+            call(&mut state, "ui.menu_item", json!({ "id": "drawn", "label": "Drawn", "command": "drawn", "icon": "M300 0" }))
+                .unwrap_err()
+                .code,
+            "bad_arguments"
+        );
     }
 }

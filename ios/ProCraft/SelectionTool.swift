@@ -380,8 +380,12 @@ struct SelectionToolbar: View {
         // and only from a selection there is
         let joins = tool.kind != .automatic
         let removable = joins && has
+        // the plugins that put a row here, next to Color Fill (asked again as they change)
+        let plugins = PluginsModel.shared
+        let _ = plugins.changes
+        let pluginActions = plugins.store.actionsIn(place: .selectionTool)
         FloatingToolbar(
-            layout: ToolbarLayout(screenWidth: screenWidth, count: 8, roomy: buttonRoomy, narrow: buttonNarrow),
+            layout: ToolbarLayout(screenWidth: screenWidth, count: 8 + pluginActions.count, roomy: buttonRoomy, narrow: buttonNarrow),
             onBackground: { tool.setPopup(.none) }
         ) {
             ForEach(SelectionKind.allCases, id: \.self) { kind in
@@ -410,6 +414,12 @@ struct SelectionToolbar: View {
                 tool.openPopup(.saved)
             }
             ToolbarButton(icon: PcIcons.colorFill, label: tr("Color Fill"), active: tool.colorFill, width: w, iconSize: 37) { tool.toggleColorFill() }
+            // a plugin's fills beside it, drawn from each one's own path data
+            ForEach(pluginActions, id: \.key) { action in
+                ToolbarButton(icon: pluginIcon(action), label: action.label, width: w, iconSize: 44) {
+                    model.runPluginAction(action.key)
+                }
+            }
             // on a model: a selection reaches every surface under it
             if model.scene.open {
                 ToolbarButton(icon: PcIcons.xRay, label: tr("X-Ray"), active: AppSettings.shared.selectionXRay, width: w, iconSize: 44) {
@@ -421,6 +431,15 @@ struct SelectionToolbar: View {
     }
 }
 
+/// A plugin action's icon, drawn from its own path data on the icons' 24-unit grid; where it gave
+/// none, the app's plugins icon.
+private func pluginIcon(_ action: PluginAction) -> PcIcon {
+    guard let d = action.icon else { return PcIcons.actions }
+    return PcIcon(name: "plugin:\(action.key)", width: 24, height: 24, parts: [
+        PcIconPart(d: d, stroke: 0, fill: true, evenOdd: true),
+    ])
+}
+
 /// A popover over the selection toolbar: feathering the selection, or the selections kept.
 struct SelectionPopover: View {
     let model: CanvasModel
@@ -430,7 +449,11 @@ struct SelectionPopover: View {
         let tool = model.selection
         if tool.popup != .none {
             let width = tool.popup == .feather ? featherWidth : toolbarMenuWidth
-            let layout = ToolbarLayout(screenWidth: screen.width, count: 8, roomy: buttonRoomy, narrow: buttonNarrow)
+            // the plugins' rows beside Color Fill move the buttons, so the popover follows them
+            let plugins = PluginsModel.shared
+            let _ = plugins.changes
+            let count = 8 + plugins.store.actionsIn(place: .selectionTool).count
+            let layout = ToolbarLayout(screenWidth: screen.width, count: count, roomy: buttonRoomy, narrow: buttonNarrow)
             let centre = layout.buttonCentre(tool.popup == .feather ? 4 : 5, screenWidth: screen.width)
             let left = min(max(centre - width / 2, 0), screen.width - width)
             ToolbarPopover(

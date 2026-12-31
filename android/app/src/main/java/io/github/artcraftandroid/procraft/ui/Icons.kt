@@ -693,6 +693,9 @@ object PcIcons {
 
     private fun solid(name: String, vararg paths: String): ImageVector = icon(name, *paths.map { Part(it, 1.2f, true) }.toTypedArray())
 
+    /** A plugin's icon, from its own path data on the icons' 24-unit grid, filled even-odd. */
+    fun fromPath(name: String, d: String): ImageVector = icon(name, Part(d, 0f, true, evenOdd = true))
+
     /** A shape filled where its parts overlap too, in a 24 frame. */
     private fun filled(name: String, d: String): ImageVector = icon(name, Part(d, 0f, true))
 

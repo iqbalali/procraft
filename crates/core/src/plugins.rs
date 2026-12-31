@@ -241,6 +241,9 @@ pub struct PluginAction {
     pub key: String,
     pub label: String,
     pub place: PluginPlace,
+    /// The action's icon, as path data on the interface icons' 24-unit grid; none where the
+    /// interface draws its label alone.
+    pub icon: Option<String>,
 }
 
 /// A command a running plugin has put in the QuickMenu picker.
@@ -275,6 +278,9 @@ pub enum PluginPlace {
     /// In the gallery, beside the app's own rows (interface 23): Pull and the like, run while the
     /// gallery is shown.
     Gallery,
+    /// In the selection tool's options bar, next to Color Fill: a fill of what is selected, run
+    /// while the tool is open.
+    SelectionTool,
 }
 
 impl PluginPlace {
@@ -289,6 +295,7 @@ impl PluginPlace {
             "pen" => Some(PluginPlace::Pen),
             "layers" => Some(PluginPlace::Layers),
             "gallery" => Some(PluginPlace::Gallery),
+            "selection" => Some(PluginPlace::SelectionTool),
             _ => None,
         }
     }
@@ -304,6 +311,7 @@ impl PluginPlace {
             PluginPlace::Pen => "pen",
             PluginPlace::Layers => "layers",
             PluginPlace::Gallery => "gallery",
+            PluginPlace::SelectionTool => "selection",
         }
     }
 }

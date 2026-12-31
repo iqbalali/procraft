@@ -59,13 +59,17 @@ private val SavedThumb = Color(0xFF000000)
 private val SavedReveal = 82.dp
 private val SavedDelete = Color(0xFFEE4246)
 
+/** The plugins that put a fill beside Color Fill, read again as the plugins change. */
+private fun selectionPluginActions(vm: CanvasViewModel) =
+    vm.plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.SELECTION_TOOL)
+
 /** The selection tool's floating toolbar: its four ways, and what can be done with the selection. */
 @Composable
 fun SelectionToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = Modifier) {
     val has = vm.hasSelection
     val drawing = vm.freehand.isNotEmpty()
     FloatingToolbar(
-        toolbarLayout(screenWidth, 8, SelectionButtonRoomy, SelectionIcon, SelectionPill),
+        toolbarLayout(screenWidth, 8 + selectionPluginActions(vm).size, SelectionButtonRoomy, SelectionIcon, SelectionPill),
         onBackground = { vm.selectionPopup = SelectionPopup.NONE },
         modifier = modifier,
         segments = {
@@ -100,6 +104,15 @@ fun SelectionToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
             vm.openSelectionPopup(SelectionPopup.SAVED)
         }
         ToolbarButton(PcIcons.ColorFill, tr("Color Fill"), active = vm.colorFill, width = w, iconSize = 37.dp) { vm.toggleColorFill() }
+        // a plugin's fills beside it, drawn from each one's own path data (asked again as the plugins change)
+        for (action in remember(vm.pluginList) { selectionPluginActions(vm) }) {
+            ToolbarButton(
+                action.icon?.let { PcIcons.fromPath("plugin:" + action.key, it) } ?: PcIcons.TabPlugins,
+                action.label,
+                width = w,
+                iconSize = 44.dp,
+            ) { vm.runPluginAction(action.key) }
+        }
         // on a model: a selection reaches every surface under it
         if (vm.modelOpen) ToolbarButton(PcIcons.XRay, tr("X-Ray"), active = vm.selectionXRay, width = w, iconSize = 44.dp) { vm.toggleSelectionXRay() }
         ToolbarButton(PcIcons.ClearSelection, tr("Clear"), enabled = has || drawing, width = w, iconSize = 44.dp, onHold = { vm.clearSelectionAndLeave() }) { vm.clearSelection() }
@@ -112,7 +125,8 @@ fun SelectionPopover(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val popup = vm.selectionPopup
     if (popup == SelectionPopup.NONE) return
     val width = if (popup == SelectionPopup.FEATHER) FeatherWidth else MenuWidth
-    val layout = toolbarLayout(screenWidth, 8, SelectionButtonRoomy, SelectionIcon, SelectionPill)
+    // the plugins' rows beside Color Fill move the buttons, so the popover follows them
+    val layout = toolbarLayout(screenWidth, 8 + selectionPluginActions(vm).size, SelectionButtonRoomy, SelectionIcon, SelectionPill)
     val centre = toolbarButtonCentre(screenWidth, layout, if (popup == SelectionPopup.FEATHER) 4 else 5, 8)
     val left = (centre - width / 2).coerceIn(0.dp, screenWidth - width)
     MenuPopover(centre - left, left, toolbarButtonsTop(screenHeight), width) {
