@@ -1058,6 +1058,7 @@ impl TextEditor {
             said = Some(Said::Notice(tr("Preset saved"), false));
         }
         // the presets kept: their dropdown above the cards, one taken onto the letters
+        let was_open = self.preset_menu;
         let kept = presets.list();
         let row = (!kept.is_empty()).then(|| {
             let row = Rect::from_min_max(
@@ -1151,8 +1152,9 @@ impl TextEditor {
             }
         }
         // the dropdown, while it is open: a look taken onto the letters, or the presets kept
-        // (renamed and deleted) while the cog asked for that
-        if self.preset_menu
+        // (renamed and deleted) while the cog asked for that. Not the frame it was opened in:
+        // the very click that opened it would land on the list's "beside it" and close it again
+        if self.preset_menu && !(!was_open && self.preset_menu)
             && let Some(row) = row
         {
             let kept_presets = presets.clone();
