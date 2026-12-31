@@ -836,9 +836,12 @@ impl TextEditor {
             self.told = self.chosen;
             session.text_select(self.chosen.0 as u32, self.chosen.1 as u32);
         }
-        // Escape closes the preset dropdown, else it is Done
-        if self.preset_menu {
-            self.preset_menu = false;
+        // Escape closes the open list, else it is Done
+        if self.preset_menu || self.preset_manage {
+            if crate::ui::escape(ctx) {
+                self.preset_menu = false;
+                self.preset_manage = false;
+            }
         } else if crate::ui::escape(ctx) {
             self.end(session, true);
         }
@@ -1058,8 +1061,6 @@ impl TextEditor {
             said = Some(Said::Notice(tr("Preset saved"), false));
         }
         // the presets kept: their dropdown above the cards, one taken onto the letters
-        let was_open = self.preset_menu;
-        let was_manage = self.preset_manage;
         let kept = presets.list();
         let row = (!kept.is_empty()).then(|| {
             let row = Rect::from_min_max(
@@ -1076,6 +1077,11 @@ impl TextEditor {
                 Weight::Regular,
                 argb(SHEET_INK),
             );
+            // the row taken first: the cog, taken after, wins where the two overlap
+            if tapped(ui, row, "preset dropdown") {
+                self.preset_menu = !self.preset_menu;
+                self.preset_manage = false;
+            }
             look.icon(ui, &icons::CHEVRON_DOWN, crate::text_presets::chevron_rect(row).center(), 22.0, ink);
             // the cog at the row's very end, a list of its own hung from it: the presets kept,
             // renamed and deleted (the dropdown, while it is open, is put away)
@@ -1084,10 +1090,6 @@ impl TextEditor {
             if tapped(ui, gear, "manage presets") {
                 self.preset_manage = !self.preset_manage;
                 self.preset_menu = false;
-            }
-            if tapped(ui, row, "preset dropdown") {
-                self.preset_menu = !self.preset_menu;
-                self.preset_manage = false;
             }
             (row, gear)
         });
@@ -1152,20 +1154,15 @@ impl TextEditor {
             }
         }
         // the dropdown while it is open: a look taken onto the letters. Or the cog's list, of its
-        // own hung from the cog, the presets kept (renamed and deleted). Neither the frame it was
-        // opened in: the very click that opened it would land on the list's "beside it" and close
-        // it again
-        let shut = |this: &mut Self| {
-            this.preset_menu = false;
-            this.preset_manage = false;
-        };
+        // own hung from the cog, the presets kept (renamed and deleted)
         if let Some((row, gear)) = row {
-            if self.preset_menu && !(!was_open && self.preset_menu)
+            if self.preset_menu
                 && crate::text_presets::show(ui.ctx(), row, &kept, look, |look| self.take_look(session, &look.look))
             {
-                shut(self);
+                self.preset_menu = false;
+                self.preset_manage = false;
             }
-            if self.preset_manage && !(!was_manage && self.preset_manage) {
+            if self.preset_manage {
                 let kept_presets = presets.clone();
                 let kept_for_delete = presets.clone();
                 let mut rename = move |id: String, label: String| {
@@ -1174,7 +1171,8 @@ impl TextEditor {
                 let mut delete = move |id: String| kept_for_delete.delete(id);
                 let mut manage = crate::text_presets::Managing { rename: &mut rename, delete: &mut delete };
                 if crate::text_presets::show_with(ui.ctx(), gear, &kept, look, |_| {}, Some(&mut manage)) {
-                    shut(self);
+                    self.preset_menu = false;
+                    self.preset_manage = false;
                 }
             }
         }
