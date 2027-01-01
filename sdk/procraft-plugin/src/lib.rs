@@ -706,6 +706,11 @@ pub mod gallery {
     pub fn rename_stack(stack: &str, name: &str) -> Result<()> {
         call("gallery.rename_stack", &json!({ "stack": stack, "name": name })).map(|_| ())
     }
+
+    /// The document `document` named `name` (an empty name keeps the one it has).
+    pub fn rename(document: &str, name: &str) -> Result<()> {
+        call("gallery.rename", &json!({ "document": document, "name": name })).map(|_| ())
+    }
 }
 
 /// The artwork's layers.

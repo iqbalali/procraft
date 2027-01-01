@@ -160,6 +160,12 @@ pub trait DocumentAccess {
         let _ = (stack, name);
         Err(DocumentError::Unsupported("this app's stacks can't be named by plugins yet".into()))
     }
+    /// The document `document` named `name` (an empty name keeps the one it has, as the app's own
+    /// rename does).
+    fn rename(&self, document: &str, name: &str) -> Result<(), DocumentError> {
+        let _ = (document, name);
+        Err(DocumentError::Unsupported("this app's documents can't be named by plugins yet".into()))
+    }
 }
 
 /// The formats `document.export` writes.
@@ -176,7 +182,8 @@ fn opt_text<'v>(args: &'v Value, key: &str) -> Result<Option<&'v str>, ApiError>
 /// `document.export { document?, format?, to? }`, `gallery.list { document? }`,
 /// `gallery.import { path, folder? | data, file, replace? | beside?, name? | suffix? }`,
 /// `gallery.move { document, at, stack? }`, `gallery.stacks {}`,
-/// `gallery.stack { documents, name?, at? }` and `gallery.rename_stack { stack, name }`: their
+/// `gallery.stack { documents, name?, at? }`, `gallery.rename_stack { stack, name }` and
+/// `gallery.rename { document, name }`: their
 /// answers, through the app's `access` (none: the app has no documents to reach) and the plugin's
 /// folders `at`.
 pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at: &FolderCall<'_>) -> Answer {
@@ -295,6 +302,13 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
             let stack = opt_text(args, "stack")?.ok_or_else(|| ApiError::bad("`stack` is the stack to name"))?;
             let name = opt_text(args, "name")?.ok_or_else(|| ApiError::bad("`name` is what the stack is called"))?;
             access.rename_stack(stack, name).map_err(|e| e.to_api())?;
+            Ok(Value::Null)
+        }
+        "gallery.rename" => {
+            let document =
+                opt_text(args, "document")?.ok_or_else(|| ApiError::bad("`document` is the artwork to name"))?;
+            let name = opt_text(args, "name")?.ok_or_else(|| ApiError::bad("`name` is what the artwork is called"))?;
+            access.rename(document, name).map_err(|e| e.to_api())?;
             Ok(Value::Null)
         }
         _ => Err(ApiError::unknown_method(method)),

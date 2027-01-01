@@ -722,7 +722,8 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
                 Ok(()) => Ok(json!({})),
             }
         }
-        "gallery.list" | "gallery.move" | "gallery.stacks" | "gallery.stack" | "gallery.rename_stack" => {
+        "gallery.list" | "gallery.move" | "gallery.stacks" | "gallery.stack" | "gallery.rename_stack"
+        | "gallery.rename" => {
             not_counted(state, |state| documents_call(state, method, &args))
         }
         "document.export" | "gallery.import" => {

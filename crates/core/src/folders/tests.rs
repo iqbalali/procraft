@@ -3561,3 +3561,55 @@ fn a_fresh_plugin_manager_pulls_as_the_gallery_first_opens() {
     assert_eq!(gallery.len(), 1);
     assert_eq!(artwork_colour(&gallery[0].1), [3, 7, 9, 255]);
 }
+
+/// A plugin naming a closed gallery artwork names it; one open is refused until it is shut; one
+/// gone is not found; its own name and an empty one change nothing; and the gallery's order and a
+/// stack's members are as they were.
+#[test]
+fn a_gallery_artwork_is_named_by_a_plugin_and_left_whole() {
+    use crate::documents::AppDocuments;
+    use craft_plugin_host::documents::{DocumentAccess as _, DocumentError};
+
+    let app = App::new("plugin-rename", &[]);
+    let one = app.artwork("Dragon", [1, 2, 3, 255]);
+    app.saved(&one);
+    let two = app.artwork("Wyvern", [4, 5, 6, 255]);
+    app.saved(&two);
+    let stack = app.store.stack(vec![one.to_string_lossy().into_owned()]);
+    let stack = PathBuf::from(stack);
+    let one_id = folder_name(&one);
+    let _ = two;
+    let folders = app.folders();
+    let documents = AppDocuments { folders: &folders, open: None };
+    let order = |gallery: Vec<(String, PathBuf)>| -> Vec<String> {
+        gallery.into_iter().map(|(_, dir)| folder_name(&dir)).collect()
+    };
+    let was = order(app.gallery());
+    let inside = app.store.order(&stack);
+    assert!(inside.contains(&one_id), "{inside:?}");
+
+    // named, where it was in the gallery, and its stack's member still
+    documents.rename(&one_id, "Tabby").unwrap();
+    let gallery = app.gallery();
+    assert_eq!(order(gallery.clone()), was);
+    assert!(gallery.iter().any(|(name, _)| name == "Tabby"), "{gallery:?}");
+    assert_eq!(app.store.order(&stack), inside);
+
+    // its own name, and an empty one: quiet nothings
+    documents.rename(&one_id, "Tabby").unwrap();
+    documents.rename(&one_id, "  ").unwrap();
+    let dir = stack.join(&inside.iter().find(|n| **n == one_id).unwrap());
+    assert_eq!(artwork_name(&dir), "Tabby");
+
+    // open: refused until it is shut again
+    let open = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+    crate::folders::opened(&dir, Arc::downgrade(&open));
+    assert!(matches!(documents.rename(&one_id, "Wyrm"), Err(DocumentError::Busy(_))));
+    assert_eq!(artwork_name(&dir), "Tabby");
+    drop(open);
+    documents.rename(&one_id, "Wyrm").unwrap();
+    assert_eq!(artwork_name(&dir), "Wyrm");
+
+    // gone
+    assert!(matches!(documents.rename("zz", "X"), Err(DocumentError::NotFound(_))));
+}

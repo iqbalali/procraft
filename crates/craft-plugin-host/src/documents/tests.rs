@@ -178,6 +178,21 @@ impl DocumentAccess for Fake {
         one.name = name.to_owned();
         Ok(())
     }
+
+    fn rename(&self, document: &str, name: &str) -> Result<(), DocumentError> {
+        let mut docs = self.docs.lock().unwrap();
+        let doc = docs
+            .iter_mut()
+            .find(|d| d.id == document)
+            .ok_or_else(|| DocumentError::NotFound(format!("no artwork `{document}`")))?;
+        if doc.open {
+            return Err(DocumentError::Busy("it is open".into()));
+        }
+        if !name.trim().is_empty() {
+            doc.name = name.trim().to_owned();
+        }
+        Ok(())
+    }
 }
 
 /// An app with nothing but the trait's own methods: the stacks answer `unsupported`.
@@ -412,6 +427,38 @@ fn a_file_comes_in_as_a_new_document_beside_another_or_in_its_place() {
         std::fs::read_dir(&f.folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
     assert_eq!(left, ["Bird.doc", "Cat.doc", "clip.mp4"]);
+}
+
+#[test]
+fn a_document_is_named_and_left_again() {
+    let app = Fake::with(&[("a1", "Cat", "meow"), ("a2", "Dog", "woof")]);
+    let f = Folders::new("rename");
+    let (data, scratch) = (f.data(), f.scratch());
+    let at = at!(f, data, scratch);
+    call("gallery.rename", &json!({ "document": "a1", "name": "Tabby" }), Some(&app), &at).unwrap();
+    assert_eq!(call("gallery.list", &json!({}), Some(&app), &at).unwrap()[0]["name"], "Tabby");
+    // named what it already is, and an empty name: quiet nothings, the name kept
+    call("gallery.rename", &json!({ "document": "a1", "name": "Tabby" }), Some(&app), &at).unwrap();
+    call("gallery.rename", &json!({ "document": "a1", "name": "  " }), Some(&app), &at).unwrap();
+    assert_eq!(call("gallery.list", &json!({}), Some(&app), &at).unwrap()[0]["name"], "Tabby");
+    // what isn't so: no such document, one open, the arguments not as asked, an app that can't
+    let none = json!({ "document": "zz", "name": "X" });
+    assert_eq!(call("gallery.rename", &none, Some(&app), &at).map_err(|e| e.code), Err("not_found"));
+    let no_name = json!({ "document": "a1" });
+    assert_eq!(call("gallery.rename", &no_name, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+    let no_document = json!({ "name": "X" });
+    assert_eq!(call("gallery.rename", &no_document, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+    let open = {
+        app.docs.lock().unwrap()[1].open = true;
+        json!({ "document": "a2", "name": "Hound" })
+    };
+    assert_eq!(call("gallery.rename", &open, Some(&app), &at).map_err(|e| e.code), Err("busy"));
+    let bare = Bare;
+    assert_eq!(
+        call("gallery.rename", &json!({ "document": "a1", "name": "X" }), Some(&bare), &at).map_err(|e| e.code),
+        Err("unsupported")
+    );
+    assert_eq!(call("gallery.rename", &json!({}), None, &at).map_err(|e| e.code), Err("unsupported"));
 }
 
 #[test]

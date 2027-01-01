@@ -225,6 +225,22 @@ impl DocumentAccess for AppDocuments<'_> {
         store.rename_stack(dir.to_string_lossy().into_owned(), name.to_owned());
         Ok(())
     }
+
+    fn rename(&self, document: &str, name: &str) -> Result<(), DocumentError> {
+        // the app's own rename keeps the name it has over an empty one (see `Gallery::rename`),
+        // and `rename` there is a quiet nothing over the name it already has
+        if name.trim().is_empty() {
+            return Ok(());
+        }
+        let dir = self.find(document).ok_or_else(|| DocumentError::NotFound(format!("no artwork `{document}`")))?;
+        let store = self.store().ok_or_else(|| DocumentError::Unsupported("the gallery wasn't read yet".into()))?;
+        if crate::folders::unless_in_use(&dir, || store.rename(dir.to_string_lossy().into_owned(), name.to_owned()))
+            .is_none()
+        {
+            return Err(DocumentError::Busy("it is open".into()));
+        }
+        Ok(())
+    }
 }
 
 /// The stack's folder in the gallery, by its id (its folder's name): checked as a plain name, there
