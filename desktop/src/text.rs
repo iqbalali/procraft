@@ -1068,11 +1068,14 @@ impl TextEditor {
                 pos2(sheet.right() - 10.0, bar.bottom() + 50.0),
             );
             painter.rect_filled(row, 20.0, argb(SHEET_CAPSULE));
+            // the row's label, the one last taken, or Preset when what was taken is gone (renamed
+            // or deleted)
+            let chosen = self.preset_chosen.as_deref().filter(|chosen| kept.iter().any(|preset| preset.label == *chosen));
             text(
                 &painter,
                 pos2(row.left() + 16.0, row.center().y),
                 Align2::LEFT_CENTER,
-                self.preset_chosen.as_deref().unwrap_or("Preset"),
+                chosen.unwrap_or("Preset"),
                 15.0,
                 Weight::Regular,
                 argb(SHEET_INK),
@@ -1157,7 +1160,10 @@ impl TextEditor {
         // own hung from the cog, the presets kept (renamed and deleted)
         if let Some((row, gear)) = row {
             if self.preset_menu
-                && crate::text_presets::show(ui.ctx(), row, &kept, look, |look| self.take_look(session, &look.look))
+                && crate::text_presets::show(ui.ctx(), row, &kept, look, |preset| {
+                    self.preset_chosen = Some(preset.label.clone());
+                    self.take_look(session, &preset.look)
+                })
             {
                 self.preset_menu = false;
                 self.preset_manage = false;
