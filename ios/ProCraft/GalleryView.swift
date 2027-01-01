@@ -65,17 +65,14 @@ private struct CellSize {
 /// The title's font at its own size, for how wide and tall it is.
 private let titleFont = UIFont.systemFont(ofSize: 36, weight: .bold)
 
-/// How many columns the gallery's size control may add, and where its step is kept: fewer columns
-/// make the thumbnails bigger, and a step taken away from the count the screen's rule gives.
-private let galleryThumbKey = "gallery.thumb.columns"
-private let galleryThumbMost = 3
+/// Where the gallery's size slider's zoom is kept: bigger thumbnails, fewer columns.
+private let galleryZoomKey = "gallery.thumb.zoom"
 
-/// How many columns the gallery has in a window `screen` big (the shared core's rule), `step` taken
-/// from it: three upright and four on its side, made bigger or smaller by the size control; never
-/// under one, and never more than three added (smaller than the rule makes them).
-private func galleryColumnCount(_ screen: CGSize, step: Int) -> Int {
-    let base = max(Int(galleryColumns(width: Float(screen.width), landscape: screen.width > screen.height)), 1)
-    return min(max(base - step, 1), base + galleryThumbMost)
+/// How many columns the gallery has in a window `screen` big (the shared core's rule), `zoom`
+/// making the cells bigger or smaller: three upright and four on its side as always, never under
+/// one.
+private func galleryColumnCount(_ screen: CGSize, zoom: Float) -> Int {
+    max(Int(galleryColumns(width: Float(screen.width), landscape: screen.width > screen.height, zoom: zoom)), 1)
 }
 
 /// A title row button's name, as More's list shows it.
@@ -168,8 +165,12 @@ struct GalleryView: View {
     @State private var recovery: ProgressShown?
     /// The artwork being opened has taken long enough to say so.
     @State private var slowOpening = false
-    /// The size control's step from the columns the screen's rule gives: minus, bigger thumbnails.
-    @State private var thumbStep = UserDefaults.standard.integer(forKey: galleryThumbKey)
+    /// The size slider's zoom: bigger cells, fewer columns, held where the core's rule holds it;
+    /// kept for the next time. (A step kept under the old stepper goes by it no longer.)
+    @State private var zoom: Float = {
+        let kept = UserDefaults.standard.object(forKey: "gallery.thumb.zoom") as? Double ?? 1.0
+        return galleryZoomClamp(zoom: Float(kept))
+    }()
 
     init(onOpen: @escaping (OpenArtwork) -> Void) {
         self.onOpen = onOpen
@@ -209,7 +210,7 @@ struct GalleryView: View {
     /// A stack's artworks flying back into its cell, over the gallery growing back.
     @ViewBuilder private func flyingBack(_ screen: CGSize) -> some View {
         if let back = model.flyingBack {
-            let columns = galleryColumnCount(screen, step: thumbStep)
+            let columns = galleryColumnCount(screen, zoom: zoom)
             let cell = CellSize(screenWidth: screen.width, columns: columns)
             GeometryReader { place in
                 let origin = Interface.shared.rect(place.frame(in: .global)).origin
@@ -370,7 +371,7 @@ struct GalleryView: View {
     }
 
     private func grid(_ screen: CGSize) -> some View {
-        let columns = galleryColumnCount(screen, step: thumbStep)
+        let columns = galleryColumnCount(screen, zoom: zoom)
         let cell = CellSize(screenWidth: screen.width, columns: columns)
         return ScrollView {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell.pitch), spacing: 0), count: columns), spacing: 0) {
@@ -411,7 +412,8 @@ struct GalleryView: View {
         let titleX: Float = model.openStack != nil && !selecting ? 60 : 32
         return galleryHeaderFit(
             width: Float(screen.width), titleX: titleX, titleWidth: Float(width.rounded(.up)),
-            selecting: selecting, landscape: screen.width > screen.height, inStack: model.openStack != nil
+            selecting: selecting, landscape: screen.width > screen.height, inStack: model.openStack != nil,
+            slider: true
         )
     }
 
@@ -473,8 +475,10 @@ struct GalleryView: View {
             SelectHeader(
                 title: model.openStack?.name ?? "ProCraft",
                 fit: fit,
+                zoom: zoom,
                 canAct: { canAct($0, pick) },
                 onAction: act,
+                onZoom: setZoom,
                 onDone: endSelecting
             )
         } else {
@@ -482,10 +486,12 @@ struct GalleryView: View {
                 stack: model.openStack?.name,
                 fit: fit,
                 backLit: drag.backLit,
+                zoom: zoom,
                 onBackPlaced: { model.backAt = $0 },
                 onBack: { model.showStack(nil) },
                 onAbout: { withAnimation(Motion.easeInOut(0.3)) { about = true } },
                 onAction: act,
+                onZoom: setZoom,
                 onNew: { withAnimation(Motion.menuOpen) { newCanvasOpen.toggle() } }
             )
         }
@@ -803,10 +809,6 @@ struct GalleryView: View {
                         .allowsHitTesting(false)
                 }
                 .animation(.easeInOut(duration: renamed ? 0.3 : 0.15), value: renamed)
-                if !model.entries.isEmpty, !renamed {
-                    thumbStepper
-                        .frame(width: screen.size.width, height: screen.size.height, alignment: .bottomTrailing)
-                }
                 overlays(screen.size)
                 if let what = renaming {
                     RenameArtwork(renaming: what, from: model.thumbAt[what.shown.dir], screen: screen.size) { name in
@@ -846,31 +848,13 @@ struct GalleryView: View {
             .sized(screen)
     }
 
-    /// The size control's step: a step up takes a column away (bigger thumbnails), a step down
-    /// adds one, three either way the most; kept for the next time.
-    private func stepThumb(_ bigger: Bool) {
-        let step = min(max(thumbStep + (bigger ? 1 : -1), -galleryThumbMost), galleryThumbMost)
-        guard step != thumbStep else { return }
-        thumbStep = step
-        UserDefaults.standard.set(step, forKey: galleryThumbKey)
-    }
-
-    /// The gallery's size control, bottom right: − and + either side of a step, a tap making the
-    /// thumbnails bigger or smaller at once.
-    private var thumbStepper: some View {
-        HStack(spacing: 0) {
-            ForEach([(tr("−"), true), (tr("+"), false)], id: \.1) { label, bigger in
-                Text(verbatim: label)
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(Pc.galleryText)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-                    .onTapGesture { stepThumb(bigger) }
-            }
-        }
-        .background(Capsule().fill(Pc.capsule))
-        .overlay(Capsule().strokeBorder(Pc.capsuleEdge, lineWidth: 1))
-        .padding(20)
+    /// The size slider's zoom: held to what the core's rule holds it to, and kept for the next
+    /// time.
+    private func setZoom(_ value: Float) {
+        let held = galleryZoomClamp(zoom: value)
+        guard held != zoom else { return }
+        zoom = held
+        UserDefaults.standard.set(Double(held), forKey: galleryZoomKey)
     }
 
     #if DEBUG
@@ -952,9 +936,46 @@ private struct GalleryTitle: View {
     }
 }
 
+/// The gallery's size slider, left of the title row's capsule where `fit` gives it room: a drag
+/// along the track makes the thumbnails bigger (fewer columns) or smaller (more of them), from
+/// half to twice the size they are as always — the zoom the grid's columns go by. A plain track
+/// and knob, as the capsule's own look is.
+private struct GallerySizeSlider: View {
+    let zoom: Float
+    let onZoom: (Float) -> Void
+    /// Where the zoom's own range sits on the track (the core's rule holds it there).
+    private let least: Float = 0.5
+    private let most: Float = 2.0
+
+    var body: some View {
+        GeometryReader { place in
+            let w = place.size.width
+            let at = CGFloat((zoom - least) / (most - least))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Pc.capsuleEdge.opacity(0.35))
+                    .frame(height: 4)
+                    .padding(.horizontal, 11)
+                Circle()
+                    .fill(Pc.capsule)
+                    .overlay(Circle().strokeBorder(Pc.capsuleEdge, lineWidth: 1))
+                    .frame(width: 22, height: 22)
+                    .offset(x: (w - 22) * at)
+            }
+            .frame(width: w, height: place.size.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0) { drag in
+                    let t = min(max(drag.location.x / w, 0), 1)
+                    onZoom(least + Float(t) * (most - least))
+                }
+            )
+        }
+    }
+}
+
 /// A capsule button's face: its name, or, More alone in the capsule, its glyph.
-private struct CapsuleLabel: View {
-    let button: GalleryButton
+private struct CapsuleLabel: View {    let button: GalleryButton
     let alone: Bool
     let ink: Color
 
@@ -1001,16 +1022,20 @@ private struct HeaderCapsule: View {
 
 /// The title row: the app's name (in a stack, the way back and its name), the capsule of Select,
 /// Import and Photo and the round + that makes a new canvas, laid out by `fit`: in a narrow window
-/// some or all of the buttons go under More and the title shrinks to fit, never wrapping.
+/// some or all of the buttons go under More and the title shrinks to fit, never wrapping. Where
+/// `fit` gives it room, the size slider sits left of the capsule.
 private struct GalleryHeader: View {
     let stack: String?
     let fit: GalleryHeaderFit
     /// An artwork dragged rests on the way back, to go back.
     let backLit: Bool
+    /// The size slider's zoom, and what a drag on it says.
+    let zoom: Float
     let onBackPlaced: (CGRect) -> Void
     let onBack: () -> Void
     let onAbout: () -> Void
     let onAction: (GalleryAction) -> Void
+    let onZoom: (Float) -> Void
     let onNew: () -> Void
 
     var body: some View {
@@ -1044,6 +1069,12 @@ private struct GalleryHeader: View {
                     .padding(.leading, 32)
                     .padding(.top, 11)
             }
+            if fit.slider_width > 0 {
+                GallerySizeSlider(zoom: zoom, onZoom: onZoom)
+                    .frame(width: CGFloat(fit.slider_width), height: 45)
+                    .padding(.leading, CGFloat(fit.slider_left))
+                    .padding(.top, 10)
+            }
             HStack(spacing: 0) {
                 Spacer()
                 HeaderCapsule(fit: fit, ink: Pc.galleryText, onAction: onAction)
@@ -1072,8 +1103,11 @@ private struct GalleryHeader: View {
 private struct SelectHeader: View {
     let title: String
     let fit: GalleryHeaderFit
+    /// The size slider's zoom, and what a drag on it says.
+    let zoom: Float
     let canAct: (GalleryAction) -> Bool
     let onAction: (GalleryAction) -> Void
+    let onZoom: (Float) -> Void
     let onDone: () -> Void
 
     var body: some View {
@@ -1082,6 +1116,12 @@ private struct SelectHeader: View {
                 .frame(height: titleFont.lineHeight)
                 .padding(.leading, 32)
                 .padding(.top, 11)
+            if fit.slider_width > 0 {
+                GallerySizeSlider(zoom: zoom, onZoom: onZoom)
+                    .frame(width: CGFloat(fit.slider_width), height: 45)
+                    .padding(.leading, CGFloat(fit.slider_left))
+                    .padding(.top, 10)
+            }
             HStack(spacing: 0) {
                 Spacer()
                 HeaderCapsule(fit: fit, ink: Pc.galleryTitle, canAct: canAct, onAction: onAction)

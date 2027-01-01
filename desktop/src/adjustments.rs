@@ -708,6 +708,7 @@ mod tests {
             key: "org.example.halftone.dots".to_owned(),
             label: "Halftone".to_owned(),
             place: procraft_core::PluginPlace::Adjustments,
+        icon: None,
         };
         let alone = menu_groups(&[], std::slice::from_ref(&action), false);
         assert_eq!(alone.last().unwrap(), &vec![("Plugins".to_owned(), MenuRow::Plugins)]);

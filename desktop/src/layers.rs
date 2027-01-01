@@ -3078,6 +3078,7 @@ mod tests {
             key: key.to_owned(),
             label: label.to_owned(),
             place: procraft_core::PluginPlace::Layers,
+            icon: None,
         };
         layers.panel_actions = vec![action("p.settings", "Paper"), action("p.views", "Layer view")];
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));

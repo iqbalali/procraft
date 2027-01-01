@@ -1,6 +1,10 @@
 package io.github.artcraftandroid.procraft.ui
 
 import io.github.artcraftandroid.procraft.tr
+import android.content.Context
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.animation.togetherWith
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
@@ -171,6 +175,16 @@ fun GalleryScreen(vm: CanvasViewModel) {
     var opening by remember { mutableStateOf<PinchOpening?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
+    // the size slider's zoom: bigger cells, fewer columns, kept for the next time
+    val keptZoom = remember { context.getSharedPreferences("interface", Context.MODE_PRIVATE) }
+    var zoom by remember { mutableFloatStateOf(io.github.artcraftandroid.procraft.core.galleryZoomClamp(keptZoom.getFloat("gallery.zoom", 1f))) }
+    val setZoom: (Float) -> Unit = { z ->
+        val held = io.github.artcraftandroid.procraft.core.galleryZoomClamp(z)
+        if (held != zoom) {
+            zoom = held
+            keptZoom.edit().putFloat("gallery.zoom", held).apply()
+        }
+    }
     // what Select's actions act on now (the shared core's rules)
     fun picked() = vm.store.pick(vm.galleryEntries, selected, vm.openStack != null)
 
@@ -202,7 +216,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             label = "blur",
         )
         // the shared core's columns: by the way the screen is turned, or in a narrow window by its width
-        val columns = io.github.artcraftandroid.procraft.core.galleryColumns(screenWidth.value, screenWidth > screenHeight).toInt()
+        val columns = io.github.artcraftandroid.procraft.core.galleryColumns(screenWidth.value, screenWidth > screenHeight, zoom).toInt()
         val dropCell = cellSize(screenWidth, columns)
         // the title row laid out for the window (the shared core's rules): the buttons that fit,
         // the rest under More, and the title on one line, shrunk to fit beside them
@@ -220,6 +234,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
             selecting,
             headerConfig.screenWidthDp > headerConfig.screenHeightDp,
             vm.openStack != null,
+            true,
         )
         val titleHeight = with(headerDensity) { titleSize.height.toDp() }
         // a cutout over the title or the buttons (a camera's, on an upright phone): the title row and all
@@ -260,6 +275,8 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     title = vm.openStack?.name ?: "ProCraft",
                     fit = fit,
                     titleHeight = titleHeight,
+                    zoom = zoom,
+                    onZoom = setZoom,
                     count = pick.entries.size,
                     canStack = pick.canStack,
                     onStack = {
@@ -284,6 +301,8 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     stack = vm.openStack?.name,
                     fit = fit,
                     titleHeight = titleHeight,
+                    zoom = zoom,
+                    onZoom = setZoom,
                     onMore = { moreOpen = !moreOpen },
                     backLit = backLit,
                     onBackPlaced = { dropPlaces.back = it },
@@ -878,6 +897,8 @@ private fun GalleryHeader(
     stack: String?,
     fit: io.github.artcraftandroid.procraft.core.GalleryHeaderFit,
     titleHeight: Dp,
+    zoom: Float,
+    onZoom: (Float) -> Unit,
     onMore: () -> Unit,
     backLit: Boolean,
     onBackPlaced: (androidx.compose.ui.geometry.Rect) -> Unit,
@@ -891,6 +912,13 @@ private fun GalleryHeader(
     Box(Modifier.fillMaxWidth().height(55.dp)) {
         // into a stack the title changes at once; back out, the stack's name fades out as the
         // gallery's fades in
+        if (fit.sliderWidth > 0f) {
+            GallerySizeSlider(
+                zoom,
+                onZoom,
+                Modifier.align(Alignment.TopStart).padding(start = fit.sliderLeft.dp, top = 10.dp).width(fit.sliderWidth.dp).height(45.dp),
+            )
+        }
         androidx.compose.animation.AnimatedContent(
             stack,
             transitionSpec = {
@@ -994,6 +1022,50 @@ private fun CapsuleLabel(b: io.github.artcraftandroid.procraft.core.GalleryButto
 }
 
 /**
+ * The gallery's size slider, left of the title row's capsule where [fit] gives it room: a drag
+ * along the track makes the thumbnails bigger (fewer columns) or smaller (more of them), from
+ * half to twice the size they are as always — the zoom the grid's columns go by. A plain track
+ * and knob, as the capsule's own look is.
+ */
+@Composable
+private fun GallerySizeSlider(zoom: Float, onZoom: (Float) -> Unit, modifier: Modifier) {
+    val least = 0.5f
+    val most = 2f
+    BoxWithConstraints(modifier, contentAlignment = Alignment.CenterStart) {
+        val at = ((zoom - least) / (most - least)).coerceIn(0f, 1f)
+        Box(
+            Modifier
+                .matchParentSize()
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        down.consume()
+                        val w = size.width.toFloat()
+                        if (w > 0f) {
+                            onZoom(least + (down.position.x / w).coerceIn(0f, 1f) * (most - least))
+                            drag(down.id) { change ->
+                                change.consume()
+                                onZoom(least + (change.position.x / w).coerceIn(0f, 1f) * (most - least))
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 11.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(Pc.CapsuleEdge.copy(alpha = 0.35f)))
+        }
+        Box(
+            Modifier
+                .offset(x = (maxWidth - 22.dp) * at)
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(Pc.Capsule)
+                .border(1.dp, Pc.CapsuleEdge, CircleShape),
+        )
+    }
+}
+
+/**
  * Select's title row: upright, Share, Delete and More; on a wide screen Stack, Preview, Share,
  * Duplicate and Delete side by side (in a stack no Stack); in a narrow window More alone, as [fit]
  * lays it out. Each is dimmed until it can act on the [count] picked artworks and stacks (Stack on
@@ -1005,6 +1077,8 @@ private fun SelectHeader(
     title: String,
     fit: io.github.artcraftandroid.procraft.core.GalleryHeaderFit,
     titleHeight: Dp,
+    zoom: Float,
+    onZoom: (Float) -> Unit,
     count: Int,
     canStack: Boolean,
     onStack: () -> Unit,
@@ -1017,6 +1091,13 @@ private fun SelectHeader(
 ) {
     val any = count > 0
     Box(Modifier.fillMaxWidth().height(55.dp)) {
+        if (fit.sliderWidth > 0f) {
+            GallerySizeSlider(
+                zoom,
+                onZoom,
+                Modifier.align(Alignment.TopStart).padding(start = fit.sliderLeft.dp, top = 10.dp).width(fit.sliderWidth.dp).height(45.dp),
+            )
+        }
         Box(Modifier.padding(start = 32.dp, top = 11.dp).size(fit.titleRoom.dp, titleHeight), contentAlignment = Alignment.CenterStart) {
             GalleryTitle(title, Pc.GalleryTitle, fit, Modifier)
         }

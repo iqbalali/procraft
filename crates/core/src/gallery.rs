@@ -121,18 +121,30 @@ impl GalleryEntry {
 const GALLERY_NARROW: f32 = 600.0;
 /// The width a column takes in a narrow window, one column more than fit.
 const GALLERY_COLUMN: f32 = 256.0;
+/// How much bigger or smaller the gallery's cells are made by its size slider (1.0 as always):
+/// its columns go by a column a share of [`GALLERY_COLUMN`] wide.
+pub const GALLERY_ZOOM_LEAST: f32 = 0.5;
+pub const GALLERY_ZOOM_MOST: f32 = 2.0;
+
+/// `zoom` held to what the slider gives: as always under 0.5, at most twice as big.
+#[uniffi::export]
+pub fn gallery_zoom_clamp(zoom: f32) -> f32 {
+    zoom.clamp(GALLERY_ZOOM_LEAST, GALLERY_ZOOM_MOST)
+}
 
 /// How many columns the gallery's grid has in a window `width` wide (`landscape`: wider than
 /// tall): three upright and four on its side; a narrower window (beside another, or a phone) one
-/// more than fit 256 wide, so its artworks stay a size to see: two on a phone upright.
+/// more than fit 256 wide, so its artworks stay a size to see: two on a phone upright. `zoom`
+/// (what the gallery's size slider says, 1.0 as always) scales the cell: twice as big, half the
+/// columns, a narrower window one more than fit `GALLERY_COLUMN / zoom`.
 #[uniffi::export]
-pub fn gallery_columns(width: f32, landscape: bool) -> u32 {
+pub fn gallery_columns(width: f32, landscape: bool, zoom: f32) -> u32 {
+    let zoom = gallery_zoom_clamp(zoom);
     if width < GALLERY_NARROW {
-        (width / GALLERY_COLUMN).floor().max(0.0) as u32 + 1
-    } else if landscape {
-        4
+        (width / (GALLERY_COLUMN * zoom)).floor().max(0.0) as u32 + 1
     } else {
-        3
+        let base: f32 = if landscape { 4.0 } else { 3.0 };
+        (base / zoom).round().max(1.0) as u32
     }
 }
 
@@ -160,15 +172,19 @@ pub struct GalleryButton {
 }
 
 /// The gallery's title row laid out for the window: the capsule's buttons (`more` holds those
-/// that don't fit, in More's list), where the capsule's left edge is and how wide it is, and the
-/// title's size as a share of its own (it shrinks to fit beside the capsule, never under 0.3) and
-/// the most it may be wide (past that, at 0.3, it is cut short).
+/// that don't fit, in More's list), where the capsule's left edge is and how wide it is, where
+/// the size slider sits (its width 0 when there's no room for it), and the title's size as a
+/// share of its own (it shrinks to fit beside them, never under 0.3) and the most it may be wide
+/// (past that, at 0.3, it is cut short).
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct GalleryHeaderFit {
     pub buttons: Vec<GalleryButton>,
     pub more: Vec<GalleryAction>,
     pub capsule_left: f32,
     pub capsule_width: f32,
+    /// The size slider's left edge and width (points): 0 wide when it doesn't show.
+    pub slider_left: f32,
+    pub slider_width: f32,
     pub title_scale: f32,
     pub title_room: f32,
 }
@@ -186,6 +202,11 @@ const HEADER_TITLE_GAP: f32 = 12.0;
 const HEADER_TITLE_LEAST: f32 = 0.3;
 /// More alone in the capsule (its glyph, no name).
 pub const GALLERY_MORE_ALONE: f32 = 56.0;
+/// The size slider's width, and its gap before the capsule; it shows beside them when there's
+/// room to keep the title at a quarter of its own size at least.
+pub const GALLERY_SLIDER: f32 = 120.0;
+const GALLERY_SLIDER_GAP: f32 = 12.0;
+const GALLERY_SLIDER_LEAST_TITLE: f32 = 0.25;
 
 fn button(action: GalleryAction) -> GalleryButton {
     let (label, width) = match action {
@@ -204,8 +225,10 @@ fn button(action: GalleryAction) -> GalleryButton {
 
 /// The gallery's title row in a window `width` wide (`landscape`: wider than tall): the title
 /// starts `title_x` in and is `title_width` wide at its own size (36), `selecting` or not, in a
-/// stack or not. With room, every button shows (selecting, all five only on a window on its side);
-/// with less, some and More; under 440 wide, More alone. The title then shrinks to fit.
+/// stack or not. `slider`: the size slider wants its room left of the capsule (it shows when the
+/// title keeps at least a quarter of its own size beside it). With room, every button shows
+/// (selecting, all five only on a window on its side); with less, some and More; under 440 wide,
+/// More alone. The title then shrinks to fit.
 #[uniffi::export]
 pub fn gallery_header_fit(
     width: f32,
@@ -214,9 +237,11 @@ pub fn gallery_header_fit(
     selecting: bool,
     landscape: bool,
     in_stack: bool,
+    slider: bool,
 ) -> GalleryHeaderFit {
     use GalleryAction::*;
-    let room = width - (title_x + title_width) - HEADER_ROUND;
+    let slider_wanted = if slider { GALLERY_SLIDER + GALLERY_SLIDER_GAP } else { 0.0 };
+    let room = width - (title_x + title_width) - HEADER_ROUND - slider_wanted;
     let all: Vec<GalleryAction> = if !selecting {
         vec![Select, Import, Photo]
     } else if in_stack {
@@ -243,10 +268,24 @@ pub fn gallery_header_fit(
     }
     let capsule_width: f32 = buttons.iter().map(|b| b.width).sum();
     let gap = if selecting { 13.0 } else { 12.0 };
-    let capsule_left = width - HEADER_END - HEADER_ROUND - gap - capsule_width;
+    let mut capsule_left = width - HEADER_END - HEADER_ROUND - gap - capsule_width;
+    // the slider: left of the capsule (the capsule stays put, right of it), shown only where the
+    // title keeps a quarter of its own size at least beside it
+    let (slider_left, slider_width) = if slider && width >= HEADER_NARROW {
+        let left = capsule_left - GALLERY_SLIDER_GAP - GALLERY_SLIDER;
+        let title_room_now = left - HEADER_TITLE_GAP - title_x;
+        let keeps = title_width <= 0.0 || title_room_now >= title_width * GALLERY_SLIDER_LEAST_TITLE;
+        if keeps && left >= title_x {
+            (left, GALLERY_SLIDER)
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
     let title_room = (capsule_left - HEADER_TITLE_GAP - title_x).max(0.0);
     let title_scale = if title_width > 0.0 { (title_room / title_width).clamp(HEADER_TITLE_LEAST, 1.0) } else { 1.0 };
-    GalleryHeaderFit { buttons, more, capsule_left, capsule_width, title_scale, title_room }
+    GalleryHeaderFit { buttons, more, capsule_left, capsule_width, slider_left, slider_width, title_scale, title_room }
 }
 
 /// How long a dragged artwork rests on a stack, or on the way back out of the stack open (its
@@ -2475,7 +2514,7 @@ mod tests {
         // tablets upright and on their side: Select, Import and Photo, the title at its size; the
         // capsule 12 left of + (44, 20 in)
         for (width, landscape) in [(640.0, false), (744.0, false), (800.0, false), (1024.0, true), (1280.0, true)] {
-            let fit = gallery_header_fit(width, 32.0, TITLE, false, landscape, false);
+            let fit = gallery_header_fit(width, 32.0, TITLE, false, landscape, false, false);
             assert_eq!(actions(&fit), [Select, Import, Photo], "{width}");
             assert!(fit.more.is_empty());
             assert_eq!(fit.capsule_width, 69.0 + 71.0 + 66.0);
@@ -2483,7 +2522,7 @@ mod tests {
             assert_eq!(fit.title_scale, 1.0, "{width}");
             // selecting: on its side Stack, Preview, Share, Duplicate and Delete; upright Share,
             // Delete and More (Preview, Stack, Duplicate); the round button 13 right of them
-            let picking = gallery_header_fit(width, 32.0, TITLE, true, landscape, false);
+            let picking = gallery_header_fit(width, 32.0, TITLE, true, landscape, false, false);
             if landscape {
                 assert_eq!(actions(&picking), [Stack, Preview, Share, Duplicate, Delete], "{width}");
                 assert!(picking.more.is_empty());
@@ -2495,9 +2534,9 @@ mod tests {
             assert_eq!(picking.title_scale, 1.0, "{width}");
         }
         // in a stack, selecting: no Stack, in the row or under More
-        let fit = gallery_header_fit(1024.0, 60.0, TITLE, true, true, true);
+        let fit = gallery_header_fit(1024.0, 60.0, TITLE, true, true, true, false);
         assert_eq!(actions(&fit), [Preview, Share, Duplicate, Delete]);
-        let fit = gallery_header_fit(744.0, 60.0, TITLE, true, false, true);
+        let fit = gallery_header_fit(744.0, 60.0, TITLE, true, false, true, false);
         assert_eq!(fit.more, [Preview, Duplicate]);
     }
 
@@ -2505,28 +2544,28 @@ mod tests {
     fn a_narrow_window_keeps_the_title_on_one_line_beside_fewer_buttons() {
         use GalleryAction::*;
         // a phone upright (411 wide): More alone holds them all; the title fits at its size
-        let fit = gallery_header_fit(411.0, 32.0, TITLE, false, false, false);
+        let fit = gallery_header_fit(411.0, 32.0, TITLE, false, false, false, false);
         assert_eq!(actions(&fit), [More]);
         assert_eq!(fit.more, [Select, Import, Photo]);
         assert_eq!(fit.capsule_width, GALLERY_MORE_ALONE);
         assert_eq!(fit.title_scale, 1.0);
         assert!(32.0 + TITLE + 12.0 <= fit.capsule_left);
-        let picking = gallery_header_fit(411.0, 32.0, TITLE, true, false, false);
+        let picking = gallery_header_fit(411.0, 32.0, TITLE, true, false, false, false);
         assert_eq!(actions(&picking), [More]);
         assert_eq!(picking.more, [Stack, Preview, Share, Duplicate, Delete]);
         // a window too narrow to give the room 300: Select and More (Import, Photo)
-        let fit = gallery_header_fit(500.0, 32.0, TITLE, false, false, false);
+        let fit = gallery_header_fit(500.0, 32.0, TITLE, false, false, false, false);
         assert_eq!(actions(&fit), [Select, More]);
         assert_eq!(fit.more, [Import, Photo]);
         assert!(fit.title_room >= TITLE);
         // on its side but not 560 of room: Share, Delete and More
-        let picking = gallery_header_fit(700.0, 32.0, TITLE, true, true, false);
+        let picking = gallery_header_fit(700.0, 32.0, TITLE, true, true, false, false);
         assert_eq!(actions(&picking), [Share, Delete, More]);
         // a long stack name shrinks to fit beside the buttons, no smaller than 0.3, and the room
         // it gets never runs under the capsule
         for width in [300.0, 360.0, 411.0, 500.0, 640.0, 900.0] {
             for selecting in [false, true] {
-                let fit = gallery_header_fit(width, 60.0, 900.0, selecting, width > 600.0, true);
+                let fit = gallery_header_fit(width, 60.0, 900.0, selecting, width > 600.0, true, false);
                 assert!(fit.title_scale >= 0.3 && fit.title_scale <= 1.0);
                 assert!(60.0 + fit.title_room + 12.0 <= fit.capsule_left + 0.01 || fit.title_room == 0.0);
                 if fit.title_scale > 0.3 && fit.title_scale < 1.0 {
@@ -2548,27 +2587,78 @@ mod tests {
             (1133.0, true, 4),
             (1280.0, true, 4),
         ] {
-            assert_eq!(gallery_columns(width, landscape), columns, "{width}");
+            assert_eq!(gallery_columns(width, landscape, 1.0), columns, "{width}");
         }
         // a phone upright (and a window as narrow): two across, each cell's picture box (the
         // pitch less 40 across, less 82 down) a usable size, where three left it tiny
         for width in [320.0, 360.0, 393.0, 411.0, 480.0] {
-            let columns = gallery_columns(width, false);
+            let columns = gallery_columns(width, false, 1.0);
             assert_eq!(columns, 2, "{width}");
             let pitch = width / columns as f32;
             assert!(pitch - 40.0 >= 120.0 && pitch - 82.0 >= 78.0, "{width}");
         }
         // half a tablet: three; very narrow: one; a phone on its side: four
-        assert_eq!(gallery_columns(560.0, false), 3);
-        assert_eq!(gallery_columns(240.0, false), 1);
-        assert_eq!(gallery_columns(851.0, true), 4);
+        assert_eq!(gallery_columns(560.0, false, 1.0), 3);
+        assert_eq!(gallery_columns(240.0, false, 1.0), 1);
+        assert_eq!(gallery_columns(851.0, true, 1.0), 4);
         // never fewer columns for a wider window, upright
         let mut last = 0;
         for w in (200..1400).step_by(10) {
-            let n = gallery_columns(w as f32, false);
+            let n = gallery_columns(w as f32, false, 1.0);
             assert!(n >= last, "{w}");
             last = n;
         }
+    }
+
+    #[test]
+    fn the_size_slider_zooms_the_grid_and_shows_where_there_is_room() {
+        use GalleryAction::*;
+        // twice as big: half the columns on a wide window, one more than fit 512 upright
+        assert_eq!(gallery_columns(800.0, false, 2.0), 2);
+        assert_eq!(gallery_columns(1024.0, true, 2.0), 2);
+        assert_eq!(gallery_columns(411.0, false, 2.0), 1);
+        // half as big: twice the columns
+        assert_eq!(gallery_columns(800.0, false, 0.5), 6);
+        assert_eq!(gallery_columns(1024.0, true, 0.5), 8);
+        // and zoom is held to its range
+        assert_eq!(gallery_columns(800.0, false, 9.0), gallery_columns(800.0, false, GALLERY_ZOOM_MOST));
+        assert_eq!(gallery_columns(800.0, false, 0.0), gallery_columns(800.0, false, GALLERY_ZOOM_LEAST));
+        // never fewer columns for a wider window, zoomed too
+        for zoom in [0.5, 0.75, 1.0, 1.5, 2.0] {
+            let mut last = 0;
+            for w in (200..1400).step_by(10) {
+                let n = gallery_columns(w as f32, false, zoom);
+                assert!(n >= last, "{w} {zoom}");
+                last = n;
+            }
+        }
+
+        // the slider takes its room left of the capsule, the title shrinking to a quarter of its
+        // own size at least
+        let fit = gallery_header_fit(1024.0, 32.0, TITLE, false, false, false, true);
+        assert_eq!(actions(&fit), [Select, Import, Photo]);
+        assert_eq!(fit.slider_width, GALLERY_SLIDER);
+        assert_eq!(fit.slider_left + fit.slider_width + GALLERY_SLIDER_GAP, fit.capsule_left);
+        // the capsule where it always was; the title keeps its size when there's room enough
+        let plain = gallery_header_fit(1024.0, 32.0, TITLE, false, false, false, false);
+        assert_eq!(fit.capsule_left, plain.capsule_left);
+        assert_eq!(fit.title_scale, 1.0);
+        // a long title shrinks to make room, no smaller than a quarter of its own size; with no
+        // room for even that, no slider
+        let fit = gallery_header_fit(700.0, 32.0, 500.0, false, false, false, true);
+        assert_eq!(fit.slider_width, GALLERY_SLIDER);
+        assert!(fit.title_scale >= GALLERY_SLIDER_LEAST_TITLE && fit.title_scale < 1.0);
+        let fit = gallery_header_fit(500.0, 32.0, 900.0, false, false, false, true);
+        assert_eq!(fit.slider_width, 0.0);
+        let plain = gallery_header_fit(500.0, 32.0, 900.0, false, false, false, false);
+        assert_eq!(fit.capsule_left, plain.capsule_left);
+        // a narrow window: no slider either
+        let fit = gallery_header_fit(411.0, 32.0, TITLE, false, false, false, true);
+        assert_eq!(fit.slider_width, 0.0);
+        // selecting on its side, the slider beside the five buttons
+        let fit = gallery_header_fit(1280.0, 60.0, TITLE, true, true, false, true);
+        assert_eq!(actions(&fit), [Stack, Preview, Share, Duplicate, Delete]);
+        assert_eq!(fit.slider_width, GALLERY_SLIDER);
     }
 
     /// The name kept in the artwork's file in `dir`.

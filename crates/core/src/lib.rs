@@ -393,6 +393,7 @@ pub use frame::{configure, screen_profile};
 pub use gallery::{
     ArtworkStore, DELETE_UNDONE, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork,
     GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit,
+    gallery_zoom_clamp,
     gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
 };
 pub use gestures::{

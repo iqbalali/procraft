@@ -4169,6 +4169,7 @@ mod tests {
             key: "org.example.plugin.go".to_owned(),
             label: "Go".to_owned(),
             place: procraft_core::PluginPlace::Card,
+            icon: None,
         }];
         let mut tapped = |plugin: &PluginInfo| {
             let Page { ctx, look, time, .. } = &mut page;

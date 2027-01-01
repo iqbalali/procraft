@@ -313,6 +313,8 @@ pub struct Gallery {
     /// Select: on, the artworks and stacks picked (by folder), More's list open, the picked
     /// artworks shown one at a time (and which), and the alert asking before they are deleted.
     selecting: bool,
+    /// The size slider's zoom: bigger cells, fewer columns, kept for the next time.
+    zoom: f32,
     picked: Vec<String>,
     more_open: bool,
     preview: Option<(Vec<GalleryArtwork>, usize, bool, f32)>,
@@ -511,6 +513,7 @@ impl Gallery {
             plugin_push_inline: false,
             screen_px: (1920, 1080),
             selecting: false,
+            zoom: gallery_zoom_kept(),
             picked: Vec::new(),
             more_open: false,
             preview: None,
@@ -1010,7 +1013,8 @@ impl Gallery {
     }
 
     /// The title row laid out for the window (the core's rules): the buttons that fit, the rest
-    /// under More, the title on one line shrunk to fit beside them.
+    /// under More, the size slider where there's room for it, the title on one line shrunk to fit
+    /// beside them.
     fn header_fit(&mut self, ui: &Ui, screen: Rect) -> GalleryHeaderFit {
         let title = self.stack.as_ref().map_or("ProCraft", |s| s.1.as_str()).to_owned();
         let own = crate::look::layout_no_wrap(ui.painter(), title, Weight::Bold.font(36.0), Color32::WHITE).size();
@@ -1023,6 +1027,7 @@ impl Gallery {
             self.selecting,
             screen.width() > screen.height(),
             self.stack.is_some(),
+            true,
         );
         self.plugin_actions_inline = false;
         self.plugin_push_inline = false;
@@ -1035,6 +1040,7 @@ impl Gallery {
                 false,
                 screen.width() > screen.height(),
                 self.stack.is_some(),
+                true,
             );
             if screen.width() - extra >= 440.0 && inline.title_scale >= 0.7 {
                 fit = inline;
@@ -1049,6 +1055,7 @@ impl Gallery {
                     false,
                     screen.width() > screen.height(),
                     self.stack.is_some(),
+                    true,
                 );
                 if inline.title_room >= own.x * 0.3 {
                     fit = inline;
@@ -1084,9 +1091,44 @@ impl Gallery {
     /// Select's title row: the title, then (on a wide window) Stack, Preview, Share, Duplicate and
     /// Delete (in a stack no Stack), or Share, Delete and More, or in a narrow window More alone,
     /// each dimmed until it can act; then the blue round button that ends selecting.
+    /// The size slider's zoom: held to what the core's rule holds it to, and kept for the next
+    /// time.
+    fn set_zoom(&mut self, zoom: f32) {
+        let held = procraft_core::gallery_zoom_clamp(zoom);
+        if held != self.zoom {
+            self.zoom = held;
+            crate::kept_files::keep(ZOOM, &format!("{held}"));
+        }
+    }
+
+    /// The size slider left of the capsule where `fit` gives it room: a drag along the track makes
+    /// the thumbnails bigger (fewer columns) or smaller (more of them).
+    fn size_slider(&mut self, ui: &Ui, screen: Rect, fit: &GalleryHeaderFit) {
+        if fit.slider_width <= 0.0 {
+            return;
+        }
+        let row = Rect::from_min_size(pos2(screen.left() + fit.slider_left, screen.top() + 10.0), vec2(fit.slider_width, 45.0));
+        let response = ui.interact(row, ui.scope_id().with("gallery size"), Sense::drag());
+        if let Some(p) = response.interact_pointer_pos() {
+            let t = ((p.x - row.left() - 11.0) / (row.width() - 22.0)).clamp(0.0, 1.0);
+            self.set_zoom(0.5 + t * 1.5);
+        }
+        let painter = ui.painter();
+        let mid = row.center().y;
+        painter.rect_filled(
+            Rect::from_min_max(pos2(row.left() + 11.0, mid - 2.0), pos2(row.right() - 11.0, mid + 2.0)),
+            2.0,
+            argb(CAPSULE_EDGE).gamma_multiply(0.35),
+        );
+        let knob = pos2(row.left() + 11.0 + (row.width() - 22.0) * ((self.zoom - 0.5) / 1.5).clamp(0.0, 1.0), mid);
+        painter.circle_filled(knob, 11.0, argb(CAPSULE));
+        painter.circle_stroke(knob, 11.0, Stroke::new(1.0, argb(CAPSULE_EDGE)));
+    }
+
     fn select_header(&mut self, ui: &Ui, look: &mut Look, screen: Rect) {
         let top = screen.top();
         let fit = self.header_fit(ui, screen);
+        self.size_slider(ui, screen, &fit);
         let title = self.stack.as_ref().map_or("ProCraft", |s| s.1.as_str()).to_owned();
         title_text(ui, pos2(screen.left() + 32.0, top + 11.0), Align2::LEFT_TOP, &title, argb(TITLE), &fit);
         let painter = ui.painter();
@@ -1585,6 +1627,7 @@ impl Gallery {
             return None;
         }
         let fit = self.header_fit(ui, screen);
+        self.size_slider(ui, screen, &fit);
         let painter = ui.painter();
         let top = screen.top();
         if let Some((_, name)) = self.stack.clone() {
@@ -1699,7 +1742,7 @@ impl Gallery {
     /// The artworks and stacks, three across (four on a wide window, fewer and bigger on a narrow
     /// one), scrolling.
     fn grid(&mut self, ui: &mut Ui, rect: Rect) -> Option<Asked> {
-        let columns = gallery_columns(rect.width(), rect.width() > rect.height() + HEADER).max(1) as usize;
+        let columns = gallery_columns(rect.width(), rect.width() > rect.height() + HEADER, self.zoom).max(1) as usize;
         let pitch = rect.width() / columns as f32;
         let rows = self.entries.len().div_ceil(columns);
         let mut asked = None;
@@ -2865,6 +2908,15 @@ fn one_line(
 
 /// The app's file the canvas sizes of New Canvas are kept in.
 const PRESETS: &str = "presets.json";
+/// Where the size slider's zoom is kept.
+const ZOOM: &str = "gallery-zoom";
+
+/// The zoom as last kept (1.0 as always, held where the core's rule holds it).
+fn gallery_zoom_kept() -> f32 {
+    crate::kept_files::read(ZOOM)
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .map_or(1.0, procraft_core::gallery_zoom_clamp)
+}
 
 /// The most memory (bytes) an animation's frames take in Preview: past it they are smaller.
 const PLAYED_MOST: f64 = 256e6;
@@ -3722,6 +3774,7 @@ mod tests {
                 key: key.to_owned(),
                 label: label.to_owned(),
                 place: procraft_core::PluginPlace::Gallery,
+                icon: None,
             })
             .collect();
         assert_eq!(gallery_action_icon(&shown.gallery.plugin_actions[0].key).unwrap().name, icons::TAB_IMPORT.name);
@@ -3779,6 +3832,7 @@ mod tests {
             key: PUSH_GALLERY.to_owned(),
             label: "Push".to_owned(),
             place: procraft_core::PluginPlace::Gallery,
+            icon: None,
         }];
         shown.gallery.notice("Push: 1 written; 0 failed.".into());
         shown.gallery.notice("Pull: 1 added.".into());
@@ -3809,6 +3863,7 @@ mod tests {
             key: PUSH_GALLERY.to_owned(),
             label: "Push".to_owned(),
             place: procraft_core::PluginPlace::Gallery,
+            icon: None,
         }];
         shown.whole(Vec::new());
         let draw = |shown: &mut Shown| {
