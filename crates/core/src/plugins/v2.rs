@@ -818,7 +818,18 @@ impl Plugins {
 
     /// Runs a gallery menu item by its registered action key, without an open canvas.
     pub fn gallery_action_brought(&self, key: &str) -> Option<crate::folders::FolderBroughtIn> {
-        if !self.run_v2_action(key, None) {
+        self.gallery_action_brought_args(key, None)
+    }
+
+    /// Runs a gallery menu item by its registered action key, without an open canvas, told
+    /// `stack` (the stack it was asked on, by its id: none outside one).
+    pub fn gallery_action_brought_args(
+        &self,
+        key: &str,
+        stack: Option<String>,
+    ) -> Option<crate::folders::FolderBroughtIn> {
+        let args = stack.map_or(Value::Null, |stack| json!({ "stack": stack }));
+        if !self.run_v2_action_args(key, None, args) {
             return None;
         }
         Some(self.wait_for_gallery_plugin())
@@ -874,9 +885,24 @@ impl Plugins {
     /// A version 2 plugin's menu item `key` tapped, come from window point `at` (a pen's button):
     /// what it runs is run. False if it is no plugin's menu item.
     pub(crate) fn run_v2_action(&self, key: &str, at: Option<crate::PanelPoint>) -> bool {
+        self.run_v2_action_args(key, at, Value::Null)
+    }
+
+    /// A version 2 plugin's menu item `key` tapped, come from window point `at` (a pen's button)
+    /// and told `args` besides (where in the gallery it was asked from: a stack's id, say): what
+    /// it runs is run. False if it is no plugin's menu item.
+    pub(crate) fn run_v2_action_args(&self, key: &str, at: Option<crate::PanelPoint>, args: Value) -> bool {
         let Some((host, command)) = self.v2_menu_item(key) else { return false };
         host.registry().at = at;
-        let args = at.map_or(Value::Null, |at| json!({ "x": at.x, "y": at.y }));
+        let args = match (at, args) {
+            (Some(at), extra) => {
+                let mut args = extra.as_object().cloned().unwrap_or_default();
+                args.insert("x".into(), json!(at.x));
+                args.insert("y".into(), json!(at.y));
+                Value::Object(args)
+            }
+            (None, extra) => extra,
+        };
         let ran = if command.contains(':') {
             self.run_plugin_command(&command, args)
         } else {
@@ -1528,6 +1554,20 @@ impl Plugins {
     pub fn set_foreground(&self, foreground: bool) {
         self.safe().foreground = foreground;
         self.note_live();
+    }
+
+    /// A gallery menu item `key` of a plugin run, told `stack` (the stack it was asked on, by the
+    /// folder's name as `gallery.list` gives it; none outside one): it runs, the plugins' work
+    /// waited for, and what came in from a folder as it ran taken for the caller — what a plugin
+    /// said to tell (a notice) among it where the folder brought nothing. A long call, not for the
+    /// main thread.
+    pub fn gallery_action_brought_on_stack(
+        &self,
+        key: String,
+        stack: Option<String>,
+    ) -> crate::folders::FolderBroughtIn {
+        let brought = self.gallery_action_brought_args(&key, stack).unwrap_or_default();
+        crate::folders::FolderBroughtIn { notice: brought.notice.or_else(|| self.take_plugin_notice()), ..brought }
     }
 }
 

@@ -410,11 +410,29 @@ struct GalleryView: View {
         let width = (title as NSString).size(withAttributes: [.font: titleFont]).width
         // in a stack the name follows the way back; selecting, it stands alone
         let titleX: Float = model.openStack != nil && !selecting ? 60 : 32
-        return galleryHeaderFit(
+        var fit = galleryHeaderFit(
             width: Float(screen.width), titleX: titleX, titleWidth: Float(width.rounded(.up)),
             selecting: selecting, landscape: screen.width > screen.height, inStack: model.openStack != nil,
             slider: true
         )
+        // a stack's plugins' rows hang under More: More in the row for them, its room off the title's
+        if !selecting, model.openStack != nil,
+           !PluginsModel.shared.store.actionsIn(place: .gallery).isEmpty,
+           !fit.buttons.contains(where: { $0.action == .more }) {
+            let pushed = galleryHeaderFit(
+                width: Float(screen.width) - 61, titleX: titleX, titleWidth: Float(width.rounded(.up)),
+                selecting: selecting, landscape: screen.width > screen.height, inStack: model.openStack != nil,
+                slider: true
+            )
+            if pushed.buttons.contains(where: { $0.action == .more }) {
+                fit = pushed
+            } else {
+                fit.buttons.append(GalleryButton(action: .more, label: tr("More"), width: 61))
+                fit.capsuleLeft -= 61
+                fit.capsuleWidth += 61
+            }
+        }
+        return fit
     }
 
     /// The middle of `action`'s button in the title row, if it shows there.
@@ -555,7 +573,9 @@ struct GalleryView: View {
             .menuTransition(.topTrailing)
         }
         let fit = headerFit(screen)
-        if moreOpen, !fit.more.isEmpty {
+        // the plugins' gallery rows in More's list, inside a stack only
+        let pluginActions = model.openStack == nil ? [] : PluginsModel.shared.store.actionsIn(place: .gallery)
+        if moreOpen, !(fit.more.isEmpty && pluginActions.isEmpty) {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture { moreOpen = false }
@@ -567,6 +587,11 @@ struct GalleryView: View {
                     MoreRow(label: galleryActionLabel(action), enabled: canAct(action, pick)) {
                         moreOpen = false
                         act(action)
+                    }
+                } + pluginActions.map { action in
+                    MoreRow(label: action.label, enabled: true) {
+                        moreOpen = false
+                        model.runPluginAction(action.key)
                     }
                 }
             )

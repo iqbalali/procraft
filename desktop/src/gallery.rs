@@ -582,13 +582,23 @@ impl Gallery {
         if self.bringing.is_some() {
             return;
         }
+        // where it was asked from: the stack open (by its folder's name, the id the app's
+        // gallery.list gives its pages), so a plugin's row acts on it
+        let stack = self.stack.as_ref().map(|(dir, _)| {
+            std::path::Path::new(dir)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.clone())
+        });
         let plugins = Arc::clone(plugins);
         let active = key.clone();
         match std::thread::Builder::new().name("gallery plugin action".into()).spawn(move || {
-            plugins.gallery_action_brought(&key).unwrap_or_else(|| procraft_core::FolderBroughtIn {
-                notice: Some(tr("The plugin action couldn't be run.").to_owned()),
-                ..Default::default()
-            })
+            plugins
+                .gallery_action_brought_args(&key, stack)
+                .unwrap_or_else(|| procraft_core::FolderBroughtIn {
+                    notice: Some(tr("The plugin action couldn't be run.").to_owned()),
+                    ..Default::default()
+                })
         }) {
             Ok(thread) => {
                 self.bringing = Some(thread);

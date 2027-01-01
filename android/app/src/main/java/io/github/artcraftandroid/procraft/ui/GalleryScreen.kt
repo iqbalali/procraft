@@ -226,7 +226,10 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val titleSize = remember(titleText, titleStyle) { titleMeasurer.measure(titleText, titleStyle, softWrap = false, maxLines = 1).size }
         val headerDensity = LocalDensity.current
         val headerConfig = androidx.compose.ui.platform.LocalConfiguration.current
-        val fit = io.github.artcraftandroid.procraft.core.galleryHeaderFit(
+        val pluginActions =
+            if (vm.openStack != null) vm.plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.GALLERY)
+            else emptyList()
+        var fit = io.github.artcraftandroid.procraft.core.galleryHeaderFit(
             screenWidth.value,
             // in a stack the name follows the way back; selecting, it stands alone
             if (vm.openStack != null && !selecting) 60f else 32f,
@@ -236,6 +239,23 @@ fun GalleryScreen(vm: CanvasViewModel) {
             vm.openStack != null,
             true,
         )
+        // a stack's plugins' rows hang under More: More in the row for them, its room off the title's
+        if (!selecting && pluginActions.isNotEmpty() && fit.buttons.none { it.action == GalleryAction.MORE }) {
+            val pushed = io.github.artcraftandroid.procraft.core.galleryHeaderFit(
+                screenWidth.value - 61f,
+                if (vm.openStack != null && !selecting) 60f else 32f,
+                with(headerDensity) { titleSize.width.toDp().value },
+                selecting,
+                headerConfig.screenWidthDp > headerConfig.screenHeightDp,
+                vm.openStack != null,
+                true,
+            )
+            fit = if (pushed.buttons.any { it.action == GalleryAction.MORE }) pushed else fit.copy(
+                buttons = fit.buttons + io.github.artcraftandroid.procraft.core.GalleryButton(GalleryAction.MORE, tr("More"), 61f),
+                capsuleLeft = fit.capsuleLeft - 61f,
+                capsuleWidth = fit.capsuleWidth + 61f,
+            )
+        }
         val titleHeight = with(headerDensity) { titleSize.height.toDp() }
         // a cutout over the title or the buttons (a camera's, on an upright phone): the title row and all
         // under it go down below it, the menus hanging from the row with it
@@ -649,11 +669,12 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val morePlace = popoverPlace(250.dp, moreCentre, maxWidth, minRight = 4.dp)
         // Share's formats under Select's Share, or under More when Share is in its list
         val shareCentre = if (fit.buttons.any { it.action == GalleryAction.SHARE }) selectShareCentre(maxWidth) else moreCentre
-        MenuPresence(moreOpen && fit.more.isNotEmpty(), androidx.compose.ui.graphics.TransformOrigin(morePlace.arrowX / 250.dp, 0f)) { look ->
+        val moreRows = fit.more.isNotEmpty() || pluginActions.isNotEmpty()
+        MenuPresence(moreOpen && moreRows, androidx.compose.ui.graphics.TransformOrigin(morePlace.arrowX / 250.dp, 0f)) { look ->
             val place = morePlace
             val pick = picked()
             val any = pick.entries.isNotEmpty()
-            val rows = fit.more.map { action ->
+            var rows = fit.more.map { action ->
                 val label = when (action) {
                     GalleryAction.SELECT -> tr("Select")
                     GalleryAction.IMPORT -> tr("Import")
@@ -692,6 +713,13 @@ fun GalleryScreen(vm: CanvasViewModel) {
                         GalleryAction.DELETE -> deletingSelected = picked()
                         GalleryAction.MORE -> {}
                     }
+                }
+            }
+            // the plugins' gallery rows, inside a stack only
+            rows = rows + pluginActions.map { action ->
+                MoreRow(action.label, true) {
+                    moreOpen = false
+                    vm.runPluginGalleryAction(action.key)
                 }
             }
             MoreOptions(Modifier.offset(x = place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows)

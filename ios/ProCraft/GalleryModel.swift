@@ -194,6 +194,29 @@ final class GalleryModel {
         }
     }
 
+    /// A plugin's gallery action `key` run, told the stack open (by the folder's name the
+    /// gallery's list gives): what it brings in read, what the plugin said told once, and the
+    /// gallery read again if anything came.
+    func runPluginAction(_ key: String) {
+        guard let openStack else { return }
+        let stack = (openStack.dir as NSString).lastPathComponent
+        work.async { [weak self] in
+            // (a plugin's work goes deep into the core)
+            let brought = onBigStack {
+                PluginsModel.shared.store.galleryActionBroughtOnStack(key: key, stack: stack)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if brought.added + brought.updated + brought.copies > 0 {
+                    self.artworkSaved()
+                }
+                if let said = brought.notice {
+                    self.message = said
+                }
+            }
+        }
+    }
+
     /// Runs `change` on the store off the main thread, the gallery read again after it.
     private func changing(_ change: @escaping () -> Void) {
         work.async { [weak self] in

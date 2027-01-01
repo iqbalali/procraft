@@ -2908,6 +2908,27 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         brought.notice?.let { message = it }
     }
 
+    /**
+     * A plugin's gallery action [key] run, told the stack open (by the folder's name the gallery's
+     * list gives): what it brings in read, what the plugin said told once, and the gallery read
+     * again if anything came. Nothing outside a stack.
+     */
+    fun runPluginGalleryAction(key: String) {
+        val stack = openStack ?: return
+        viewModelScope.launch {
+            val brought = withContext(Dispatchers.IO) {
+                runCatching { plugins.galleryActionBroughtOnStack(key, stack.dir.name) }
+                    .onFailure { AppLog.e(TAG, "running a plugin's gallery action", it) }
+                    .getOrNull()
+            } ?: return@launch
+            if (brought.added + brought.updated + brought.copies > 0u) {
+                galleryVersion++
+                refreshGallery()
+            }
+            brought.notice?.let { message = it }
+        }
+    }
+
     fun refreshGallery() {
         viewModelScope.launch {
             val stack = openStack
